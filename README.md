@@ -63,6 +63,8 @@ TAROT_MODEL=claude-sonnet-4-5
 | `TAROT_API_FORMAT` | 否 | `openai` / `anthropic` / `responses`，默认按地址推断 |
 | `TAROT_MAX_TOKENS_PARAM` | 否 | OpenAI 格式下输出上限的字段名，默认 `max_tokens`；o 系列 / gpt-5 等新模型填 `max_completion_tokens` |
 | `TAROT_GATEWAY_CA` | 否 | 自签证书的根证书路径，默认 `gateway-ca.crt`（见下节） |
+| `TAROT_ALLOWED_HOSTS` | 否 | 部署到公网时放行的域名，逗号分隔。留空则只服务本机（见「部署到公网」） |
+| `TAROT_TRUST_PROXY` | 否 | 设在反向代理后时填 `1`，按访客真实 IP 分组限流（见「部署到公网」） |
 | `PORT` | 否 | 本地监听端口，默认 `8901` |
 | `TAROT_USAGE_LOG` | 否 | AI 用量账本路径，默认项目根目录的 `usage-log.jsonl` |
 
@@ -105,6 +107,61 @@ TAROT_GATEWAY_CA=D:\certs\my-ca.pem
 
 如果 `TAROT_GATEWAY_URL` 被设成 `http://...`，Bearer 会明文发送；这只允许本机 mock，
 生产必须用 `https://`，服务器启动会打印警告。
+
+### 部署到公网（可选）
+
+默认只服务本机：`server.js` 会校验 `Host`，只接受 `127.0.0.1:<PORT>`、`localhost:<PORT>`、`[::1]:<PORT>`。
+这是为了挡住 DNS rebinding——否则攻击者把自己的域名解析到 `127.0.0.1`，就能借访客浏览器读你的前端源码、
+蹭你的 AI 额度。
+
+要让别人通过域名访问，显式列出放行域名：
+
+```bash
+# 单个域名
+TAROT_ALLOWED_HOSTS=tarot.example.com
+
+# 多个域名，逗号分隔（可带端口）
+TAROT_ALLOWED_HOSTS=tarot.example.com,tarot.example.com:8443
+```
+
+两个行为细节：
+
+- **不配置时与原来完全等价**，本机开发不受影响。只有显式配了域名，服务才对公网开放。
+- `/api/usage`（本机用量账本）**始终只响应本机 Host**，不放行给公网访客。
+
+#### 反向代理后面
+
+用 nginx、Caddy、cloudflared 等代理转发时，`req.socket.remoteAddress` 恒为代理自身的地址，
+所有访客会挤在同一份限流额度里（默认 30 次/分钟）。此时设：
+
+```bash
+TAROT_TRUST_PROXY=1
+```
+
+服务器会优先读 `CF-Connecting-IP`（Cloudflare），其次 `X-Forwarded-For` 首段，按真实访客 IP 分组限流。
+
+> 这些请求头**可以被客户端伪造**。只有确实在代理后面时才开这个开关；直接暴露在本机端口上时开启，
+> 等于关掉限流。
+
+#### Cloudflare Tunnel 示例
+
+本机的 Node 服务是纯 HTTP，隧道这条规则填 `http://127.0.0.1:<PORT>` 即可——访客到 Cloudflare
+边缘已是 HTTPS，沿隧道加密传输，不需要给 Node 配证书。
+
+```
+tarot.example.com  →  http://127.0.0.1:8901
+```
+
+配套设置：
+
+```bash
+PORT=8901
+TAROT_ALLOWED_HOSTS=tarot.example.com
+TAROT_TRUST_PROXY=1
+```
+
+> **⚠️ 额度提醒**：网址一旦公开，任何知道它的人都能消耗你的 API 额度。部署前请评估是否需要
+> 加访问口令、按 IP 限次，或换用有免费额度的服务商。
 
 ### 收紧 `.env` 与项目目录权限（共享电脑必做）
 

@@ -459,3 +459,63 @@ test('静态文件：伪造 Host 返回 403，本机 Host 正常，/api/config �
         server.stop();
     }
 });
+
+// R6-DEPLOY：公网部署时用 TAROT_ALLOWED_HOSTS 显式放行域名。
+// 不配置该变量时必须与加固前完全一致（只服务本机），避免默认放开。
+test('公网部署：未配置放行域名时对外域名仍 403，本机照常', async () => {
+    const server = await startServer({ TAROT_API_KEY: '' });
+    try {
+        const remote = await getJson(server.port, '/index.html', { Host: 'tarot.example.com' });
+        assert.equal(remote.status, 403, '未配置 TAROT_ALLOWED_HOSTS 时对外域名不应放行');
+        const remoteApi = await getJson(server.port, '/api/config', { Host: 'tarot.example.com' });
+        assert.equal(remoteApi.status, 403);
+        const okLocal = await getJson(server.port, '/index.html');
+        assert.equal(okLocal.status, 200, '本机 Host 不受影响');
+    } finally {
+        server.stop();
+    }
+});
+
+test('公网部署：配置放行域名后页面与 /api/config 可用，未列出的域名仍 403', async () => {
+    const server = await startServer({
+        TAROT_API_KEY: '',
+        TAROT_ALLOWED_HOSTS: 'tarot.example.com, www.example.org'
+    });
+    try {
+        const page = await getJson(server.port, '/index.html', { Host: 'tarot.example.com' });
+        assert.equal(page.status, 200, '放行域名应能取到页面');
+        assert.match(page.body, /<!DOCTYPE html>/i);
+
+        const cfg = await getJson(server.port, '/api/config', { Host: 'tarot.example.com' });
+        assert.equal(cfg.status, 200, '放行域名应能探活 AI 配置');
+
+        const second = await getJson(server.port, '/index.html', { Host: 'www.example.org' });
+        assert.equal(second.status, 200, '逗号分隔的第二个域名同样放行');
+
+        const other = await getJson(server.port, '/index.html', { Host: 'evil.example' });
+        assert.equal(other.status, 403, '不在名单里的域名仍应拒绝');
+
+        const otherApi = await getJson(server.port, '/api/config', { Host: 'evil.example' });
+        assert.equal(otherApi.status, 403);
+    } finally {
+        server.stop();
+    }
+});
+
+// 账本属部署方私有信息：放行域名能读页面，但不该读到 /api/usage。
+test('公网部署：放行域名的静态与 AI 接口可用，但 /api/usage 仍只响应本机', async () => {
+    const server = await startServer({
+        TAROT_API_KEY: '',
+        TAROT_ALLOWED_HOSTS: 'tarot.example.com'
+    });
+    try {
+        const usage = await getJson(server.port, '/api/usage', { Host: 'tarot.example.com' });
+        assert.equal(usage.status, 403, '/api/usage 不对公网开放');
+        assert.equal(JSON.parse(usage.body).error, 'forbidden host');
+
+        const localUsage = await getJson(server.port, '/api/usage');
+        assert.equal(localUsage.status, 200, '本机仍可读取账本');
+    } finally {
+        server.stop();
+    }
+});

@@ -58,6 +58,20 @@ const API_FORMATS = new Set(['responses', 'openai', 'anthropic']);
 // 只认 max_tokens。默认用兼容面更广的 max_tokens，需要时用环境变量改名。
 const MAX_TOKENS_PARAM = String(process.env.TAROT_MAX_TOKENS_PARAM || '').trim() || 'max_tokens';
 
+// 公网部署：TAROT_ALLOWED_HOSTS 列出允许的对外域名（逗号分隔，可带端口）。
+// 默认留空，此时只服务本机地址，与本机开发时的行为完全一致；
+// 只有显式配置了域名，服务才对公网开放。配置示例：
+//   TAROT_ALLOWED_HOSTS=tarot.example.com
+const ALLOWED_HOSTS = String(process.env.TAROT_ALLOWED_HOSTS || '')
+    .split(',')
+    .map(item => item.trim().toLowerCase())
+    .filter(Boolean);
+
+// 反向代理（cloudflared、nginx 等）后面，socket 远端地址恒为代理自己，
+// 不从代理头取访客地址的话，所有访客会共享同一份限流额度。
+// 这些头可被客户端伪造，所以只在显式声明「我在代理后面」时才读。
+const TRUST_PROXY = process.env.TAROT_TRUST_PROXY === '1';
+
 // 本地用量账本：每条上游响应追加一行 JSONL，作为核对服务商账单的证据。
 // 测试可用 TAROT_USAGE_LOG 指向临时文件，避免污染项目目录。
 const USAGE_LOG = process.env.TAROT_USAGE_LOG || path.join(__dirname, 'usage-log.jsonl');
@@ -330,8 +344,20 @@ function rateLimit(key) {
 
 // 限流键只使用 socket 远端地址，不信任任何客户端头。x-session-id 由客户端控制，
 // 轮换它就能绕过限流；本机页面共享 127.0.0.1，因此共享 30/min 额度。
+// 在反向代理后面（TAROT_TRUST_PROXY=1）时才改读代理头，否则所有访客
+// 都会以代理自身的地址出现，共享同一份额度。
+function clientAddress(req) {
+    if (TRUST_PROXY) {
+        const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+        const cf = String(req.headers['cf-connecting-ip'] || '').trim();
+        if (cf) return cf;
+        if (forwarded) return forwarded;
+    }
+    return req.socket.remoteAddress || 'unknown';
+}
+
 function rateLimitKey(req) {
-    return `${req.socket.remoteAddress || 'unknown'}|tarot-local`;
+    return `${clientAddress(req)}|tarot-local`;
 }
 setInterval(() => {
     const now = Date.now();
@@ -340,12 +366,12 @@ setInterval(() => {
     }
 }, RATE_WINDOW_MS).unref();
 
-function isLocalOrigin(origin) {
+function isAllowedOrigin(origin) {
     let url;
     try { url = new URL(origin); } catch { return false; }
     // 只接受 http/https；ftp/file 等 scheme 即使 host 是本机也不能作为同源页面。
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
-    return isLocalHost(url.host);
+    return isAllowedHost(url.host);
 }
 
 // Host 校验：/api/usage 会暴露本机用量，只响应从本机地址访问的请求，
@@ -353,6 +379,15 @@ function isLocalOrigin(origin) {
 function isLocalHost(host) {
     return [`127.0.0.1:${activePort}`, `localhost:${activePort}`, `[::1]:${activePort}`]
         .includes(String(host || '').toLowerCase());
+}
+
+// 页面与 AI 接口的 Host 校验：本机地址，或部署方显式放行的对外域名。
+// 未配置 TAROT_ALLOWED_HOSTS 时与 isLocalHost 完全等价，保持本机开发的原行为。
+function isAllowedHost(host) {
+    if (isLocalHost(host)) return true;
+    if (ALLOWED_HOSTS.length === 0) return false;
+    const value = String(host || '').toLowerCase();
+    return ALLOWED_HOSTS.includes(value);
 }
 
 // 单个 token 字段的防御式解析：缺失、空串或非数字一律记 null。
@@ -597,12 +632,13 @@ async function handleChat(req, res) {
     if (!PROVIDER) return sendJson(res, 503, { error: 'AI 未配置：请设置 TAROT_API_BASE（或 TAROT_GATEWAY_HOST）后重启服务器' });
     if (!MODEL) return sendJson(res, 503, { error: 'AI 未配置：请设置 TAROT_MODEL 后重启服务器' });
 
-    // Host 校验：只接受本机地址，挡住 DNS rebinding 把攻击者域名解析到 127.0.0.1。
-    if (!isLocalHost(req.headers.host)) return sendJson(res, 403, { error: 'forbidden host' });
+    // Host 校验：默认只接受本机地址，挡住 DNS rebinding 把攻击者域名解析到 127.0.0.1。
+    // 部署到公网时通过 TAROT_ALLOWED_HOSTS 显式放行域名。
+    if (!isAllowedHost(req.headers.host)) return sendJson(res, 403, { error: 'forbidden host' });
 
     // Origin 校验：只允许本服务同源页面调用，挡住其他网站借浏览器蹭配额。
     const origin = req.headers.origin;
-    if (origin && !isLocalOrigin(origin)) return sendJson(res, 403, { error: 'forbidden origin' });
+    if (origin && !isAllowedOrigin(origin)) return sendJson(res, 403, { error: 'forbidden origin' });
 
     // 浏览器跨站/同站请求直接拒绝；非浏览器客户端没有该头，仍由 Host/Origin 约束。
     const fetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
@@ -770,11 +806,12 @@ async function handleRequest(req, res) {
     // 与 /api/usage 一样只允许本机 Host，避免 DNS rebinding 页面读取配置。
     if (url === '/api/config') {
         if (req.method !== 'GET' && req.method !== 'HEAD') return sendMethodNotAllowed(res, 'GET, HEAD');
-        if (!isLocalHost(req.headers.host)) return sendJson(res, 403, { error: 'forbidden host' });
+        if (!isAllowedHost(req.headers.host)) return sendJson(res, 403, { error: 'forbidden host' });
         // 只告知是否已配置，不下发模型名：前端不需要，也不该让页面暴露后端选型。
         return sendJson(res, 200, { ai: Boolean(API_KEY && MODEL && PROVIDER) });
     }
     // 本机用量汇总：只允许本机 Host 读取，返回按天聚合的请求数与本机账本 token 数。
+    // 公网访客不开放：账本属部署方私有信息。
     if (url === '/api/usage') {
         if (req.method !== 'GET' && req.method !== 'HEAD') return sendMethodNotAllowed(res, 'GET, HEAD');
         if (!isLocalHost(req.headers.host)) return sendJson(res, 403, { error: 'forbidden host' });
@@ -787,8 +824,8 @@ async function handleRequest(req, res) {
 
     // 静态文件：HEAD 与 GET 等价（只返回头，不返回响应体）
     if (req.method !== 'GET' && req.method !== 'HEAD') return sendMethodNotAllowed(res, 'GET, HEAD');
-    // 与 /api/* 一致：只服务本机页面。否则 DNS rebinding 页面可以借伪造 Host 读取前端源码。
-    if (!isLocalHost(req.headers.host)) return sendJson(res, 403, { error: 'forbidden host' });
+    // 与 /api/* 一致：默认只服务本机页面。否则 DNS rebinding 页面可以借伪造 Host 读取前端源码。
+    if (!isAllowedHost(req.headers.host)) return sendJson(res, 403, { error: 'forbidden host' });
     if (!isStaticAllowed(url)) {
         return sendJson(res, 404, { error: '未找到请求的资源' });
     }
