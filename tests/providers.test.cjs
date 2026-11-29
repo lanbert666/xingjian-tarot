@@ -58,6 +58,7 @@ async function startServer(env) {
             TAROT_API_FORMAT: '',
             TAROT_GATEWAY_CA: '',
             TAROT_ALLOW_INSECURE_TLS: '',
+            TAROT_REASONING_EFFORT: '',
             ...env
         },
         stdio: ['ignore', 'pipe', 'pipe']
@@ -210,6 +211,103 @@ test('responses 格式：TAROT_API_BASE 也能走 Responses API', async () => {
     } finally {
         srv.stop();
         await new Promise(r => mock.server.close(r));
+    }
+});
+
+test('思考档位：openai 格式下发 reasoning_effort，不带则完全不出现', async () => {
+    const mock = await startMock(() => ({
+        body: { choices: [{ message: { content: 'ok' } }], usage: { prompt_tokens: 1, completion_tokens: 1 } }
+    }));
+    const srv = await startServer({
+        TAROT_API_BASE: `http://127.0.0.1:${mock.port}/v1`,
+        TAROT_API_FORMAT: 'openai'
+    });
+    try {
+        // 不带档位：短牌阵走这条路，请求里不该多出任何思考相关字段。
+        await postChat(srv.port);
+        const plain = JSON.parse(mock.seen[0].body);
+        assert.equal(plain.reasoning_effort, undefined, '未请求思考时不应下发 reasoning_effort');
+
+        // 带档位：凯尔特十字走这条路。
+        await postChat(srv.port, JSON.stringify({
+            input: [{ role: 'user', content: [{ type: 'input_text', text: '占卜' }] }],
+            max_output_tokens: 6500,
+            reasoning: { effort: 'high' }
+        }));
+        const withEffort = JSON.parse(mock.seen[1].body);
+        assert.equal(withEffort.reasoning_effort, 'high');
+        assert.equal(withEffort.max_tokens, 6500);
+
+        // 非法档位不偷偷变成默认值，直接丢弃。
+        await postChat(srv.port, JSON.stringify({
+            input: [{ role: 'user', content: [{ type: 'input_text', text: '占卜' }] }],
+            max_output_tokens: 512,
+            reasoning: { effort: 'ultra' }
+        }));
+        assert.equal(JSON.parse(mock.seen[2].body).reasoning_effort, undefined, '未知档位应被丢弃');
+    } finally {
+        srv.stop();
+        await new Promise(r => mock.server.close(r));
+    }
+});
+
+test('思考档位：TAROT_REASONING_EFFORT=off 时即使前端请求也不下发', async () => {
+    // 有些代理不认识 reasoning_effort，直接 400；这个开关让部署方一键关掉。
+    const mock = await startMock(() => ({ body: { choices: [{ message: { content: 'ok' } }] } }));
+    const srv = await startServer({
+        TAROT_API_BASE: `http://127.0.0.1:${mock.port}/v1`,
+        TAROT_API_FORMAT: 'openai',
+        TAROT_REASONING_EFFORT: 'off'
+    });
+    try {
+        await postChat(srv.port, JSON.stringify({
+            input: [{ role: 'user', content: [{ type: 'input_text', text: '占卜' }] }],
+            max_output_tokens: 6500,
+            reasoning: { effort: 'high' }
+        }));
+        assert.equal(JSON.parse(mock.seen[0].body).reasoning_effort, undefined);
+    } finally {
+        srv.stop();
+        await new Promise(r => mock.server.close(r));
+    }
+});
+
+test('思考档位：anthropic 格式折算成 thinking 块，responses 格式保留 reasoning.effort', async () => {
+    const anthropicMock = await startMock(() => ({ body: { content: [{ type: 'text', text: 'ok' }] } }));
+    const anthropicSrv = await startServer({
+        TAROT_API_BASE: `http://127.0.0.1:${anthropicMock.port}/v1`,
+        TAROT_API_FORMAT: 'anthropic'
+    });
+    try {
+        await postChat(anthropicSrv.port, JSON.stringify({
+            input: [{ role: 'user', content: [{ type: 'input_text', text: '占卜' }] }],
+            max_output_tokens: 6500,
+            reasoning: { effort: 'high' }
+        }));
+        const sent = JSON.parse(anthropicMock.seen[0].body);
+        assert.deepEqual(sent.thinking, { type: 'enabled', budget_tokens: 3250 }, 'thinking 预算取输出上限的一半');
+    } finally {
+        anthropicSrv.stop();
+        await new Promise(r => anthropicMock.server.close(r));
+    }
+
+    const responsesMock = await startMock(() => ({
+        body: { output: [{ type: 'message', content: [{ type: 'output_text', text: 'ok' }] }] }
+    }));
+    const responsesSrv = await startServer({
+        TAROT_API_BASE: `http://127.0.0.1:${responsesMock.port}/v1`,
+        TAROT_API_FORMAT: 'responses'
+    });
+    try {
+        await postChat(responsesSrv.port, JSON.stringify({
+            input: [{ role: 'user', content: [{ type: 'input_text', text: '占卜' }] }],
+            max_output_tokens: 6500,
+            reasoning: { effort: 'high' }
+        }));
+        assert.deepEqual(JSON.parse(responsesMock.seen[0].body).reasoning, { effort: 'high' });
+    } finally {
+        responsesSrv.stop();
+        await new Promise(r => responsesMock.server.close(r));
     }
 });
 

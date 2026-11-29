@@ -72,6 +72,16 @@ const ALLOWED_HOSTS = String(process.env.TAROT_ALLOWED_HOSTS || '')
 // 这些头可被客户端伪造，所以只在显式声明「我在代理后面」时才读。
 const TRUST_PROXY = process.env.TAROT_TRUST_PROXY === '1';
 
+// 思考程度（reasoning_effort）。前端只在凯尔特十字这种长牌阵才请求高档位，
+// 短牌阵不带，避免简单问题平白多等一倍时间。
+// 但上游不一定认识这个参数（老接口、部分代理会直接 400），所以留一个开关：
+//   TAROT_REASONING_EFFORT=off     —— 永不下发，兼容不认识该参数的上游
+//   TAROT_REASONING_EFFORT=high    —— 强制覆盖前端请求的档位
+//   留空（默认）                    —— 照前端请求的档位透传
+const REASONING_EFFORTS = new Set(['low', 'medium', 'high']);
+const REASONING_EFFORT_ENV = String(process.env.TAROT_REASONING_EFFORT || '').trim().toLowerCase();
+const REASONING_OFF = ['off', 'none', 'no', '0'].includes(REASONING_EFFORT_ENV);
+
 // 本地用量账本：每条上游响应追加一行 JSONL，作为核对服务商账单的证据。
 // 测试可用 TAROT_USAGE_LOG 指向临时文件，避免污染项目目录。
 const USAGE_LOG = process.env.TAROT_USAGE_LOG || path.join(__dirname, 'usage-log.jsonl');
@@ -503,12 +513,25 @@ function flattenMessage(message) {
     return message.content.map(c => c.text).join('\n');
 }
 
+// 前端的 reasoning 用 Responses 的原生形状 { effort: 'high' }；
+// 其它两种格式没有这个字段，统一折算成字符串档位再按各自接口翻译。
+function resolveReasoningEffort(reasoning) {
+    if (REASONING_OFF) return '';
+    if (REASONING_EFFORTS.has(REASONING_EFFORT_ENV)) return REASONING_EFFORT_ENV;
+    const raw = reasoning && typeof reasoning === 'object' ? reasoning.effort : reasoning;
+    const effort = String(raw || '').trim().toLowerCase();
+    return REASONING_EFFORTS.has(effort) ? effort : '';
+}
+
 function buildUpstreamBody(format, input, maxTokens, reasoning) {
+    const effort = resolveReasoningEffort(reasoning);
     if (format === 'openai') {
         return {
             model: MODEL,
             messages: input.map(m => ({ role: m.role, content: flattenMessage(m) })),
-            [MAX_TOKENS_PARAM]: maxTokens
+            [MAX_TOKENS_PARAM]: maxTokens,
+            // 只有明确要了思考才下发；不认识的代理会因此 400，用 TAROT_REASONING_EFFORT=off 关掉。
+            ...(effort ? { reasoning_effort: effort } : {})
         };
     }
     if (format === 'anthropic') {
@@ -528,6 +551,8 @@ function buildUpstreamBody(format, input, maxTokens, reasoning) {
             model: MODEL,
             max_tokens: maxTokens,
             ...(systemParts.length ? { system: systemParts.join('\n\n') } : {}),
+            // Anthropic 的开关叫 thinking，且必须同时给预算；预算太小会 400，取输出上限的一半。
+            ...(effort ? { thinking: { type: 'enabled', budget_tokens: Math.max(1024, Math.floor(maxTokens / 2)) } } : {}),
             messages
         };
     }
@@ -536,7 +561,7 @@ function buildUpstreamBody(format, input, maxTokens, reasoning) {
         model: MODEL,
         input,
         max_output_tokens: maxTokens,
-        ...(reasoning && typeof reasoning === 'object' ? { reasoning } : {})
+        ...(effort ? { reasoning: { effort } } : {})
     };
 }
 

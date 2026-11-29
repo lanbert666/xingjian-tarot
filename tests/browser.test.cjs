@@ -3048,6 +3048,37 @@ test('R5-B1：档案内容里的 <<< 不能提前闭合定界符', { timeout: 60
     assertClean(page);
 });
 
+test('R6-1：凯尔特十字请求带 reasoning effort=high，短牌阵不带', { timeout: 90000 }, async t => {
+    // 长牌阵（10 张、6500 token）值得多花时间换质量；短牌阵多等一倍时间不划算。
+    const celticPage = await newPage(t, { ai: true });
+    await startDraw(celticPage, { question: 'E2E 凯尔特思考档位', spread: 'celtic' });
+    await autoDrawAndReveal(celticPage, 10);
+    const celticBody = mock.state.lastChatBody;
+    assert.deepEqual(celticBody.reasoning, { effort: 'high' }, '凯尔特十字应请求 high 思考档位');
+    assert.equal(celticBody.max_output_tokens, 6500);
+    assertClean(celticPage);
+
+    const singlePage = await newPage(t, { ai: true });
+    await finishSingleReading(singlePage, 'E2E 单张不思考');
+    const singleBody = mock.state.lastChatBody;
+    assert.equal(singleBody.reasoning, undefined, '灵光快占不应请求思考档位');
+    assert.equal(singleBody.max_output_tokens, 4096);
+    assertClean(singlePage);
+});
+
+test('R6-2：解读提示词要求用位置名而不是牌号', { timeout: 60000 }, async t => {
+    // 开了思考的模型爱写「核心矛盾在牌2与牌6之间」，但界面上只有位置名，用户得回头数牌。
+    const page = await newPage(t, { ai: true });
+    await finishSingleReading(page, 'E2E 位置名提示');
+    const promptText = mock.state.lastChatBody.input
+        .filter(message => message.role === 'user')
+        .map(message => message.content.map(part => part.text).join('\n'))
+        .join('\n');
+    assert.match(promptText, /用它的位置名/, '提示词应要求引用位置名');
+    assert.match(promptText, /不要用「牌1」「牌6」这类编号/, '提示词应明确禁止用牌号');
+    assertClean(page);
+});
+
 test('R4-B2：超长无空格解读在分享预览中不横向溢出', { timeout: 60000 }, async t => {
     const longAi = ['【牌1】', 'E2E 溢出解读', '【串联】', 'X'.repeat(400), '【祝福】', 'Y'.repeat(200)].join('\n');
     const page = await newPage(t, { ai: true, aiText: longAi });

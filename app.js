@@ -1820,7 +1820,7 @@ document.addEventListener('DOMContentLoaded', () => {
         },
 
         // 调用 Responses API，提取纯文本回复与截断/拒答信号
-        async chat(input, maxTokens = 4096, timeoutMs) {
+        async chat(input, maxTokens = 4096, timeoutMs, reasoning) {
             // 客户端主动超时：网关卡死时不至于让「星见正在感应」一直转圈。
             // fetch 在响应头到达时就 resolve，因此超时必须覆盖到响应体读取完成，
             // 否则上游中途断开时 await r.json() 会永远不返回。
@@ -1859,7 +1859,12 @@ document.addEventListener('DOMContentLoaded', () => {
                     r = await fetch('/api/chat', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ input, max_output_tokens: maxTokens }),
+                        body: JSON.stringify({
+                            input,
+                            max_output_tokens: maxTokens,
+                            // 只有长牌阵才带思考档位；短牌阵不带，省时间也省 token。
+                            ...(reasoning ? { reasoning: { effort: reasoning } } : {})
+                        }),
                         signal: controller.signal
                     });
                 } catch (err) {
@@ -2075,6 +2080,7 @@ document.addEventListener('DOMContentLoaded', () => {
             ...cardLines,
             '',
             '请写一份真正针对本次问题和牌面的个性化解读。每个位置必须有不同信息，不要重复套话，不要替求问者做确定性的命运断言。',
+            '行文里提到某个位置时，用它的位置名（如「阻碍」「环境」「结果」），不要用「牌1」「牌6」这类编号，求问者看不到编号。',
             spread.id === 'decision' ? '二择一中 A 和 B 分别对应求问者写下的两个选项；若问题未明确写出选项，则以第一条/第二条道路分析，并在串联中邀请对方明确具体选项。比较两条路的机会与代价，不武断指定唯一答案。' : '',
             spread.id === 'daily' ? '这是每日一抽，请给出适合今天践行的主题、提醒和一件具体小事，不做远期预测。' : '',
             getSafetyRoute(userQuestion) === 'high-stakes' ? '这是高风险专业话题。只能做一般性的自我反思，不得预测诊断结果、诉讼胜负、投资收益或明确买卖操作，并明确建议寻求有资质的专业帮助。' : '',
@@ -2088,7 +2094,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const result = await AI.chat([
                 { role: 'system', content: [{ type: 'input_text', text: buildXingjianSystem() }] },
                 { role: 'user', content: [{ type: 'input_text', text: prompt }] }
-            ], spread.id === 'celtic' ? 6500 : 4096);
+            ], spread.id === 'celtic' ? 6500 : 4096, undefined, spread.id === 'celtic' ? 'high' : '');
             if (session !== readingSession) return;
             const text = result.text;
             const sections = parseAiReading(text);

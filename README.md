@@ -62,6 +62,7 @@ TAROT_MODEL=claude-sonnet-4-5
 | `TAROT_MODEL` | 是 | 模型标识，如 `gpt-4o-mini`、`claude-sonnet-4-5`、`deepseek-chat` |
 | `TAROT_API_FORMAT` | 否 | `openai` / `anthropic` / `responses`，默认按地址推断 |
 | `TAROT_MAX_TOKENS_PARAM` | 否 | OpenAI 格式下输出上限的字段名，默认 `max_tokens`；o 系列 / gpt-5 等新模型填 `max_completion_tokens` |
+| `TAROT_REASONING_EFFORT` | 否 | 思考档位。留空＝照页面请求透传（只有凯尔特十字会要 `high`）；填 `off`＝永不下发，供不认识该参数的上游使用；填 `low`/`medium`/`high`＝强制覆盖 |
 | `TAROT_GATEWAY_CA` | 否 | 自签证书的根证书路径，默认 `gateway-ca.crt`（见下节） |
 | `TAROT_ALLOWED_HOSTS` | 否 | 部署到公网时放行的域名，逗号分隔。留空则只服务本机（见「部署到公网」） |
 | `TAROT_TRUST_PROXY` | 否 | 设在反向代理后时填 `1`，按访客真实 IP 分组限流（见「部署到公网」） |
