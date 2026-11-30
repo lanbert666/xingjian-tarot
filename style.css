@@ -656,6 +656,9 @@ body {
 .slot-label {
     position: absolute;
     top: -12px;
+    /* 标签一半悬在槽位外、下沿压在牌面上，必须高于 .flying-card 的 z-index:5，
+       否则落牌后标签下半截会被实体牌直接切掉（抽牌时「牌挡住上方字眼」）。 */
+    z-index: 6;
     background: #0f0c1b;
     border: 1px solid var(--border-color);
     border-radius: 10px;
@@ -1063,6 +1066,14 @@ body {
     color: var(--text-muted);
     letter-spacing: 0.05em;
     margin-bottom: 2rem;
+}
+
+/* 多张牌阵的「一键揭牌」：贴在提示语下方居中，逐张点击太费手时用 */
+.reveal-all-btn {
+    margin: 1.1rem auto 0;
+    width: fit-content;
+    padding: 0.6rem 1.5rem;
+    font-size: 0.9rem;
 }
 
 /* 占卜解读报告面板 */

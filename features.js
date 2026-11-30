@@ -238,7 +238,7 @@ function prepareHistoryImport(input) {
                     name: cleanText(position && position.name, 100),
                     text: cleanText(position && position.text, 2000)
                 })),
-                synthesis: cleanText(sections.synthesis || item.synthesis, 2000),
+                synthesis: cleanText(sections.synthesis || item.synthesis, 3000),
                 blessing: cleanText(sections.blessing || item.blessing, 1000)
             },
             action: cleanText(item.action, 500),

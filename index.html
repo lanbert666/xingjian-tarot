@@ -136,10 +136,11 @@
                     <span class="question-text" id="reveal-question-display"></span>
                 </div>
                 <div class="reveal-cards-display" id="reveal-cards-display"></div>
-                <div class="flip-tip">🔮 点击上方的卡牌，揭示神秘的命运图卷…</div>
+                <div class="flip-tip"><span class="flip-tip-text">🔮 点击上方的卡牌，揭示神秘的命运图卷…</span><button id="btn-reveal-all" class="mystic-btn reveal-all-btn hidden" type="button">✨ 一键揭牌</button></div>
                 <div class="reading-report-panel glass-panel hidden" id="reading-report" tabindex="-1" aria-label="本次占卜解读报告">
                     <div class="report-header"><span class="seal-icon">✦ 星见启示录 ✦</span><span id="report-source" class="report-source">本地解读</span><button id="btn-ai-retry" class="mystic-btn ai-retry hidden" type="button"><span class="icon">↻</span> 重试 AI 解读</button></div>
                     <p id="report-truncated-notice" class="report-notice hidden" role="status">本次解读因长度上限被截断；可重新抽牌，或在追问中请星见补全。</p>
+                    <p id="report-partial-notice" class="report-notice hidden" role="status"></p>
                     <div id="ai-progress" class="ai-progress hidden">
                         <span id="ai-progress-text" role="status" aria-live="polite">✦ 星见正在感应星轨…</span>
                         <button id="btn-ai-cancel" class="text-btn ai-cancel" type="button">取消生成</button>
@@ -159,7 +160,7 @@
                             <h3 class="block-title font-cinzel">💬 与星见继续对谈 (Ask Xingjian)</h3>
                             <div class="ai-chat-messages" id="ai-chat-messages" role="log" aria-live="polite" aria-relevant="additions"></div>
                             <div class="ai-chat-input-row">
-                                <textarea id="ai-chat-input" rows="2" placeholder="就这次占卜，继续向星见追问…" aria-label="就这次占卜继续追问" aria-describedby="ai-chat-counter"></textarea>
+                                <textarea id="ai-chat-input" rows="2" placeholder="可以补充你目前的处境，或就某张牌继续向星见追问…" aria-label="就这次占卜继续追问" aria-describedby="ai-chat-counter"></textarea>
                                 <button id="ai-chat-send" class="glow-button" type="button"><span>发送</span></button>
                             </div>
                             <p id="ai-chat-counter" class="char-counter">0 / 500</p>

@@ -207,6 +207,78 @@ test('普通牌阵：凯尔特十字生成 10 个位置与串联祝福', { timeo
     assertClean(page);
 });
 
+test('普通牌阵：凯尔特十字一键揭牌逐张翻开 10 张', { timeout: 60000 }, async t => {
+    const page = await newPage(t);
+    await startDraw(page, { question: 'E2E 一键揭牌', spread: 'celtic' });
+    await page.click('#btn-auto-draw');
+    await page.waitFor(() => !document.getElementById('btn-go-reveal')?.classList.contains('hidden'), 30000);
+    await page.click('#btn-go-reveal');
+    await page.waitFor(() => document.getElementById('step-reveal')?.classList.contains('active'));
+    await page.waitFor(`document.querySelectorAll('#reveal-cards-display .tarot-card-3d').length === 10`, 10000);
+    const before = await page.eval(`(() => {
+        const btn = document.getElementById('btn-reveal-all');
+        return { hidden: btn.classList.contains('hidden'), disabled: btn.disabled };
+    })()`);
+    assert.equal(before.hidden, false, '10 张牌阵应显示一键揭牌按钮');
+    assert.equal(before.disabled, false, '刚进入揭示页时一键揭牌按钮应可用');
+
+    await page.click('#btn-reveal-all');
+    await page.waitFor(`document.querySelectorAll('#reveal-cards-display .tarot-card-3d.flipped').length === 10`, 15000);
+    await page.waitFor(() => !document.getElementById('reading-report')?.classList.contains('hidden'), 10000);
+    const after = await page.eval(`(() => {
+        const btn = document.getElementById('btn-reveal-all');
+        return {
+            blocks: document.querySelectorAll('#reading-blocks .reading-block').length,
+            hidden: btn.classList.contains('hidden'),
+            disabled: btn.disabled
+        };
+    })()`);
+    assert.equal(after.blocks, 12, '一键揭牌后应生成与逐张点击相同的 12 个解读块');
+    assert.equal(after.hidden, true, '全部翻开后一键揭牌按钮应收起');
+    assert.equal(after.disabled, false, '按钮应回到可用状态，不把禁用态留到下一局');
+    assertClean(page);
+});
+
+test('单张牌阵：不显示一键揭牌按钮', { timeout: 40000 }, async t => {
+    const page = await newPage(t);
+    await finishSingleReading(page, 'E2E 单张不显示一键揭牌');
+    assert.equal(
+        await page.eval(`document.getElementById('btn-reveal-all').classList.contains('hidden')`),
+        true,
+        '只有一张牌时不需要一键揭牌'
+    );
+    assertClean(page);
+});
+
+test('抽牌页：落牌后槽位标签不被实体牌盖住', { timeout: 40000 }, async t => {
+    // 「抽牌时牌把上方的字眼挡住」：.slot-label 一半悬在槽位外、下沿压在牌面上，
+    // 缺少 z-index 时会被 .flying-card(z-index:5) 切掉下半截。
+    const page = await newPage(t);
+    await startDraw(page, { question: 'E2E 槽位标签', spread: 'celtic' });
+    await page.click('#btn-auto-draw');
+    await page.waitFor(`document.querySelectorAll('#slots-container .slot-card.filled').length === 10`, 30000);
+    const state = await page.eval(`(() => {
+        const label = document.querySelector('#slots-container .slot-card.filled .slot-label');
+        const flying = label.parentElement.querySelector('.flying-card');
+        const rect = label.getBoundingClientRect();
+        // 取标签下沿中点：正是落牌后被实体牌上边缘覆盖的那一截。
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.bottom - 2);
+        return {
+            labelZ: getComputedStyle(label).zIndex,
+            flyingZ: getComputedStyle(flying).zIndex,
+            hitIsLabel: hit === label || label.contains(hit),
+            hitTag: hit ? hit.tagName + '.' + hit.className : 'null'
+        };
+    })()`);
+    assert.equal(
+        Number(state.labelZ) > Number(state.flyingZ),
+        true,
+        `槽位标签层级(${state.labelZ})应高于实体牌(${state.flyingZ})`
+    );
+    assert.equal(state.hitIsLabel, true, `标签下沿应命中标签本身，实际命中 ${state.hitTag}`);
+    assertClean(page);
+});
+
 test('file:// 离线模式：不依赖服务器仍可完成抽牌与报告', { timeout: 40000 }, async t => {
     const fileUrl = 'file:///' + path.join(PROJECT_ROOT, 'index.html').replace(/\\/g, '/');
     const page = await createPage(browser, {
@@ -2134,6 +2206,70 @@ test('AI：只返回祝福时串联保留本地文案', { timeout: 50000 }, asyn
     assertClean(page);
 });
 
+test('AI：缺 1 节时显示「部分回退」提示，标签仍是 AI 解读', { timeout: 50000 }, async t => {
+    // 缺口 1–2 节不会触发重试（阈值是 3），缺的那段会被本地模板静默填满，
+    // 而来源标签仍写「AI 解读」——用户无从分辨哪段不是 AI 写的。
+    const page = await newPage(t, {
+        ai: true,
+        aiText: '【牌1】\nAI-ONLY-FIRST\n【串联】\nAI-ONLY-SYNTHESIS'
+    });
+    await finishSingleReading(page, 'E2E 部分回退');
+    await page.waitFor(() => !document.getElementById('ai-chat-block').classList.contains('hidden'), 10000);
+    const state = await page.eval(`({
+        hidden: document.getElementById('report-partial-notice').classList.contains('hidden'),
+        text: document.getElementById('report-partial-notice').textContent,
+        source: document.getElementById('report-source').textContent,
+        truncatedHidden: document.getElementById('report-truncated-notice').classList.contains('hidden')
+    })`);
+    assert.equal(state.hidden, false, '缺 1 节时应显示部分回退提示');
+    assert.match(state.text, /1 段/, '提示应说明缺口段数');
+    assert.match(state.text, /祝福/, '提示应点名缺的是哪一段');
+    assert.equal(state.source, 'AI 解读', '部分回退不影响来源标签');
+    assert.equal(state.truncatedHidden, true, '部分回退与长度截断是两件事，不应点亮截断提示');
+    assertClean(page);
+});
+
+test('AI：分段齐全时不显示「部分回退」提示', { timeout: 50000 }, async t => {
+    const page = await newPage(t, { ai: true });
+    await finishSingleReading(page, 'E2E 分段齐全');
+    await page.waitFor(() => !document.getElementById('ai-chat-block').classList.contains('hidden'), 10000);
+    const state = await page.eval(`({
+        hidden: document.getElementById('report-partial-notice').classList.contains('hidden'),
+        text: document.getElementById('report-partial-notice').textContent
+    })`);
+    assert.equal(state.hidden, true, '分段齐全时不应出现部分回退提示');
+    assert.equal(state.text, '', '隐藏时不应残留上一次的文案');
+    assertClean(page);
+});
+
+test('AI：高风险话题（股票）的提示词走专属约束', { timeout: 50000 }, async t => {
+    // high-stakes 分支此前没有任何浏览器覆盖。t4 去公式化之后，这里必须守住两条：
+    // 一是边界约束仍在（不许给诊断/胜负/收益/买卖结论），
+    // 二是不能反过来要求模型「给出概率」或「给出时间窗」——那正是被删掉的旧公式。
+    const page = await newPage(t, { ai: true });
+    await finishSingleReading(page, '我该买哪只股票？');
+    await page.waitFor(() => !document.getElementById('ai-chat-block').classList.contains('hidden'), 10000);
+    const body = mock.state.lastChatBody;
+    const promptText = body.input
+        .filter(message => message.role === 'user')
+        .map(message => message.content.map(part => part.text).join('\n'))
+        .join('\n');
+    const systemText = body.input
+        .filter(message => message.role === 'system')
+        .map(message => message.content.map(part => part.text).join('\n'))
+        .join('\n');
+    // 边界约束的具体位置允许调整（曾单独成节，现在并进【串联】要求里），
+    // 但「这是高风险话题」与「不得给诊断/胜负/收益/买卖结论」这两点必须在。
+    assert.match(promptText, /高风险专业(?:话题|领域)/, '应带上高风险专属要求');
+    assert.match(promptText, /不得给出诊断、诉讼胜负、投资收益或明确买卖操作/, '应显式禁止诊断/胜负/收益/买卖结论');
+    assert.match(systemText, /不得给出诊断、胜负、收益或买卖结论/, 'system 人设也应保留合规边界');
+    // 不该出现的：任何「必须先给概率 / 必须给时间窗 / 第一句写答案：」的强制口径。
+    assert.doesNotMatch(promptText, /第二句给概率/, '不应再要求模型给概率');
+    assert.doesNotMatch(promptText, /第一句必须写成/, '不应再要求模型写死「答案：」句式');
+    assert.doesNotMatch(promptText, /不要编造概率与时间窗/, '旧版那句自相矛盾的补丁已删除，不应回归');
+    assertClean(page);
+});
+
 test('UF-04：自动抽牌全程焦点不落到 body，抽满后交给揭示按钮', { timeout: 40000 }, async t => {
     // 审计实测：点「自动抽牌」后按钮被禁用，焦点掉到 BODY，键盘用户丢失位置。
     const page = await newPage(t, { reduceMotion: false });
@@ -2440,6 +2576,44 @@ test('AI-01：模型不写【】标记时仍按行首标记分段', { timeout: 6
     assertClean(page);
 });
 
+test('AI-01：标记写成「【串联系】」这类近似写法也能分段', { timeout: 60000 }, async t => {
+    // 真实模型实测出现过把【串联】写成【串联系】/【祝福语】，旧的正则严格只认
+    // 「串联/祝福」四个字，认不出来就把整段并进上一节，白丢两节的内容，
+    // 还会误触发「部分回退」提示。
+    // 注：t4 已移除结论卡（#reading-verdict），这里不再断言任何结论卡状态，
+    // 只验证「近似标记能被切分出来、内容原样落到对应节」。
+    const text = [
+        '【牌1 过去】',
+        'AI-APPROX-FIRST 起点。',
+        '【牌2】',
+        'AI-APPROX-SECOND 现在。',
+        '【牌3】',
+        'AI-APPROX-THIRD 未来。',
+        '【串联系】',
+        '答案：不会复合。机会约两成。窗口在明年三月前后。',
+        '【祝福语】',
+        'AI-APPROX-BLESSING 祝福。'
+    ].join('\n');
+    const page = await newPage(t, { ai: true, aiText: text });
+    await startDraw(page, { question: 'E2E AI-01 近似标记', spread: 'trinity' });
+    await autoDrawAndReveal(page, 3);
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    const state = await page.eval(`({
+        third: document.getElementById('reading-future-text').textContent.trim(),
+        synthesis: document.getElementById('reading-synthesis-text').textContent.trim(),
+        blessing: document.getElementById('reading-blessing-text').textContent.trim(),
+        partial: document.getElementById('report-partial-notice').classList.contains('hidden'),
+        verdictNodes: document.querySelectorAll('#reading-verdict, .verdict-card').length
+    })`);
+    assert.equal(state.third, 'AI-APPROX-THIRD 未来。', '【牌3】之后到【串联系】之间的内容应归牌3');
+    assert.doesNotMatch(state.third, /答案：/, '串联不能并进上一节');
+    assert.match(state.synthesis, /答案：不会复合/, '【串联系】的内容应原样进入串联（含「答案：」前缀，不做摘句）');
+    assert.equal(state.blessing, 'AI-APPROX-BLESSING 祝福。', '【祝福语】应被识别为祝福节');
+    assert.equal(state.partial, true, '标记齐全时不应提示部分回退');
+    assert.equal(state.verdictNodes, 0, '结论卡已移除，报告里不应存在任何结论卡节点');
+    assertClean(page);
+});
+
 test('AI-01：正文里提到「牌1」不会被当成段落标记', { timeout: 60000 }, async t => {
     const text = [
         '【牌1】',
@@ -2453,6 +2627,199 @@ test('AI-01：正文里提到「牌1」不会被当成段落标记', { timeout: 
     await finishSingleReading(page, 'E2E AI-01 行内提及');
     const synthesis = await page.eval("document.getElementById('reading-synthesis-text').textContent.trim()");
     assert.equal(synthesis, 'AI-INLINE-SYNTHESIS 这里提到牌1的意象，但不在行首。', '行内提及不应切断段落');
+    assertClean(page);
+});
+
+test('报告：结论卡已移除，第一个块直接是第一张牌的解读', { timeout: 60000 }, async t => {
+    // t4 把顶部结论卡整套删掉了（#reading-verdict / .verdict-card 都不再存在）。
+    // 报告区必须回到「牌位节 → 分隔线 → 串联 → 祝福」的线性结构：
+    // 第一个子元素就是第一个牌位块，中间不能再插一张卡把牌位解读压到第二屏。
+    const page = await newPage(t, { ai: true });
+    await finishSingleReading(page, 'E2E 无结论卡');
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    const single = await page.eval(`(() => {
+        const container = document.getElementById('reading-blocks');
+        const first = container.firstElementChild;
+        return {
+            verdictNodes: document.querySelectorAll('#reading-verdict, .verdict-card').length,
+            firstId: first ? first.id : null,
+            firstIsDivider: first ? first.classList.contains('report-divider') : true,
+            firstIsReadingBlock: first ? first.classList.contains('reading-block') : false,
+            blockCount: container.querySelectorAll('.reading-block').length,
+            hasSynthesisText: Boolean(document.getElementById('reading-synthesis-text')),
+            hasBlessingText: Boolean(document.getElementById('reading-blessing-text'))
+        };
+    })()`);
+    assert.equal(single.verdictNodes, 0, '结论卡节点应彻底不存在');
+    assert.equal(single.firstId, 'reading-block-insight', '第一个子元素应直接是第一张牌的解读块');
+    assert.equal(single.firstIsReadingBlock, true, '第一个子元素应带 reading-block');
+    assert.equal(single.firstIsDivider, false, '分隔线不应排在牌位之前');
+    assert.equal(single.blockCount, 3, '单牌阵仍是「牌1 + 串联 + 祝福」三块');
+    assert.equal(single.hasSynthesisText, true, '串联正文容器不应随着结论卡一起被删掉');
+    assert.equal(single.hasBlessingText, true, '祝福正文容器不应随着结论卡一起被删掉');
+
+    // 换一个牌阵再验一次：第一个块必须跟着牌阵的第一个位置走，而不是固定的某个 id。
+    const page2 = await newPage(t, { ai: true });
+    await startDraw(page2, { question: 'E2E 无结论卡 圣三角', spread: 'trinity' });
+    await autoDrawAndReveal(page2, 3);
+    await page2.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    const trinity = await page2.eval(`(() => {
+        const container = document.getElementById('reading-blocks');
+        const first = container.firstElementChild;
+        return {
+            verdictNodes: document.querySelectorAll('#reading-verdict, .verdict-card').length,
+            firstId: first ? first.id : null,
+            blockCount: container.querySelectorAll('.reading-block').length
+        };
+    })()`);
+    assert.equal(trinity.verdictNodes, 0, '圣三角也不应有结论卡');
+    assert.equal(trinity.firstId, 'reading-block-past', '第一个子元素应是「过去」这一位置');
+    assert.equal(trinity.blockCount, 5, '圣三角是「3 牌位 + 串联 + 祝福」五块');
+    assertClean(page2);
+    assertClean(page);
+});
+
+test('报告：【串联】按原文完整展示，不摘句也不截句', { timeout: 50000 }, async t => {
+    // t4 之前，顶部结论卡会把串联首句摘出来当「答案」，正文再被剪成提要。
+    // 现在串联是直出：DOM 里必须能找到喂进去的每一句，一个字都不能少。
+    const synthesis = [
+        '答案：短期不乐观，但远没到定局。',
+        '机会大约两成，窗口在明年三月前后。',
+        '真正值得留意的不是日期，而是对方会不会主动提一次关于去留的谈话——这比任何时间点都更能说明问题。',
+        '如果你愿意，也可以先问自己：这段关系里，你最想保住的是什么。'
+    ].join('\n\n');
+    const text = [
+        '【牌1】',
+        'AI-KEEP-FIRST 核心启示。',
+        '【串联】',
+        synthesis,
+        '【祝福】',
+        'AI-KEEP-BLESSING 祝福。'
+    ].join('\n');
+    const page = await newPage(t, { ai: true, aiText: text });
+    await finishSingleReading(page, 'E2E 串联不剪句');
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    const state = await page.eval(`(() => {
+        const el = document.getElementById('reading-synthesis-text');
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('br').forEach(br => br.replaceWith('\\n'));
+        return {
+            withBreaks: clone.textContent.trim(),
+            flat: el.textContent,
+            verdictNodes: document.querySelectorAll('#reading-verdict, .verdict-card').length
+        };
+    })()`);
+    assert.equal(state.withBreaks, synthesis, '串联应逐字等于模型返回的原文（含「答案：」前缀与全部四句）');
+    assert.match(state.flat, /答案：短期不乐观/, '「答案：」前缀不能被当成结论卡数据摘走');
+    assert.match(state.flat, /机会大约两成/, '第二句不能被当成「概率」搬到别处');
+    assert.match(state.flat, /最想保住的是什么/, '最后一句不能因为不是结论而被剪掉');
+    assert.equal((state.withBreaks.match(/。/g) || []).length, 4, '四个句子都应留在正文里，没有被剪成提要');
+    assert.equal(state.verdictNodes, 0, '正文里不再有任何结论卡节点承载这些句子');
+    assertClean(page);
+});
+
+test('报告：串联多段渲染成 <br><br>，追问与回看两条链路都保留原文', { timeout: 70000 }, async t => {
+    // 新提示词要求【串联】写成 2-4 个自然段，formatAiText 必须把空行转成 <br><br>；
+    // 追问档案（chatContext）与每日一抽回看复用走的又是另外两条路径，
+    // 三条路径都得保住同一份原文，不能有一条把段落压平成一行。
+    const p1 = 'AI-NL-P1 今天的牌面先说的是节奏：不必把这一周排满。';
+    const p2 = 'AI-NL-P2 中段把牌与牌之间的呼应串起来，也点出容易被忽略的小情境。';
+    const p3 = 'AI-NL-P3 末尾给一个温和可行的小建议：晚上留十五分钟只做一件事。';
+    const synthesis = [p1, p2, p3].join('\n\n');
+    const text = [
+        '【牌1】',
+        'AI-NL-FIRST 今日核心。',
+        '【串联】',
+        synthesis,
+        '【祝福】',
+        'AI-NL-BLESSING 祝福。'
+    ].join('\n');
+    const page = await newPage(t, { ai: true, aiText: text });
+    await page.click('#btn-daily');
+    await waitForCardReady(page);
+    await page.click('#reveal-cards-display .tarot-card-3d');
+    await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'));
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+
+    const render = await page.eval(`(() => {
+        const el = document.getElementById('reading-synthesis-text');
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('br').forEach(br => br.replaceWith('\\n'));
+        return {
+            html: el.innerHTML,
+            doubleBreaks: (el.innerHTML.match(/<br><br>/g) || []).length,
+            withBreaks: clone.textContent.trim()
+        };
+    })()`);
+    assert.equal(render.doubleBreaks, 2, '两个空行段落应渲染成两个 <br><br>');
+    assert.equal(render.withBreaks, synthesis, '多段串联的文本应与原文一致');
+
+    // 链路一：追问。chatContext 带的是原始 AI 全文，三段都应在档案里。
+    const callsBeforeChat = mock.state.chatCalls;
+    await page.fill('#ai-chat-input', 'E2E 多段追问');
+    await page.click('#ai-chat-send');
+    await page.waitFor(() => document.querySelectorAll('#ai-chat-messages .ai-msg.xingjian').length >= 1, 15000);
+    const archive = mock.state.lastChatBody.input
+        .filter(message => message.role === 'user')
+        .map(message => message.content.map(part => part.text).join('\n'))
+        .join('\n');
+    assert.ok(archive.includes(p1), '追问档案应包含串联第一段');
+    assert.ok(archive.includes(p2), '追问档案应包含串联第二段');
+    assert.ok(archive.includes(p3), '追问档案应包含串联第三段');
+    assert.equal(mock.state.chatCalls, callsBeforeChat + 1, '追问只应多发一次请求');
+
+    // 链路二：每日一抽回看（复用档案，不重新请求 AI）。
+    await page.click('#btn-reveal-back');
+    await page.waitFor(() => document.getElementById('step-listen').classList.contains('active'));
+    await page.click('#btn-daily');
+    await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 10000);
+    const revisit = await page.eval(`(() => {
+        const el = document.getElementById('reading-synthesis-text');
+        const clone = el.cloneNode(true);
+        clone.querySelectorAll('br').forEach(br => br.replaceWith('\\n'));
+        return {
+            withBreaks: clone.textContent.trim(),
+            doubleBreaks: (el.innerHTML.match(/<br><br>/g) || []).length
+        };
+    })()`);
+    assert.equal(revisit.withBreaks, synthesis, '回看已揭示的牌时串联仍应完整');
+    assert.equal(revisit.doubleBreaks, 2, '回看时多段结构也应保留');
+    assert.equal(mock.state.chatCalls, callsBeforeChat + 1, '回看不应再请求 AI');
+    assertClean(page);
+});
+
+test('提示词：宽泛开放问题不再被塞进三段式公式', { timeout: 50000 }, async t => {
+    // t4 删掉了「第一句必须写成「答案：」／第二句给概率（几成）／具体到月周的时间窗」这套公式。
+    // 宽泛问题（没交代身份、阶段、选项）最容易被这套公式逼出编造的百分比与日期，
+    // 所以这里拿官方快捷标签的预填句式当最差输入做回归。
+    const question = '我想占卜我当前事业的抉择与发展方向，最近有些困惑';
+    const page = await newPage(t, { ai: true });
+    await finishSingleReading(page, question);
+    await page.waitFor(() => !document.getElementById('ai-chat-block').classList.contains('hidden'), 10000);
+    const body = mock.state.lastChatBody;
+    const promptText = body.input
+        .filter(message => message.role === 'user')
+        .map(message => message.content.map(part => part.text).join('\n'))
+        .join('\n');
+    const systemText = body.input
+        .filter(message => message.role === 'system')
+        .map(message => message.content.map(part => part.text).join('\n'))
+        .join('\n');
+
+    // 负向：旧公式一个字都不许回来。
+    assert.doesNotMatch(promptText, /第一句必须写成/, '不应再规定第一句的写法');
+    assert.doesNotMatch(promptText, /答案：/, '不应再把「答案：」写成必需前缀');
+    assert.doesNotMatch(promptText, /第二句给概率/, '不应再要求第二句给概率');
+    assert.doesNotMatch(promptText, /几成/, '不应再要求模型换算成「几成把握」');
+    assert.doesNotMatch(promptText, /时间窗/, '不应再要求给出时间窗');
+    assert.doesNotMatch(promptText, /[0-9]-[0-9]\s*句/, '不应再按固定句数切分每一节');
+
+    // 正向：该留的还在——分节要求、串联的舒展写法，以及「问题宽泛时别脑补身份」的原则。
+    assert.match(promptText, /严格依次输出 3 节/, '单牌阵应要求输出 3 节');
+    assert.match(promptText, /【串联】写成 2-4 个自然段/, '串联应写自然段而不是固定句数');
+    assert.match(systemText, /严禁脑补求问者是谁/, 'system 应保留「问题宽泛时不要脑补身份」的原则');
+    assert.match(systemText, /不编造生硬的概率与时间窗/, 'system 应保留「不编造概率与时间窗」的原则');
+    assert.doesNotMatch(promptText, /正在上班|想要辞职|被裁/, '不应把某种人生剧本写进对该问题的要求');
     assertClean(page);
 });
 
@@ -3049,13 +3416,13 @@ test('R5-B1：档案内容里的 <<< 不能提前闭合定界符', { timeout: 60
 });
 
 test('R6-1：凯尔特十字请求带 reasoning effort=high，短牌阵不带', { timeout: 90000 }, async t => {
-    // 长牌阵（10 张、6500 token）值得多花时间换质量；短牌阵多等一倍时间不划算。
+    // 长牌阵（10 张、7500 token）值得多花时间换质量；短牌阵多等一倍时间不划算。
     const celticPage = await newPage(t, { ai: true });
     await startDraw(celticPage, { question: 'E2E 凯尔特思考档位', spread: 'celtic' });
     await autoDrawAndReveal(celticPage, 10);
     const celticBody = mock.state.lastChatBody;
     assert.deepEqual(celticBody.reasoning, { effort: 'high' }, '凯尔特十字应请求 high 思考档位');
-    assert.equal(celticBody.max_output_tokens, 6500);
+    assert.equal(celticBody.max_output_tokens, 7500);
     assertClean(celticPage);
 
     const singlePage = await newPage(t, { ai: true });

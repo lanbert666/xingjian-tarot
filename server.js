@@ -352,8 +352,6 @@ function rateLimit(key) {
     return true;
 }
 
-// 限流键只使用 socket 远端地址，不信任任何客户端头。x-session-id 由客户端控制，
-// 轮换它就能绕过限流；本机页面共享 127.0.0.1，因此共享 30/min 额度。
 // 在反向代理后面（TAROT_TRUST_PROXY=1）时才改读代理头，否则所有访客
 // 都会以代理自身的地址出现，共享同一份额度。
 function clientAddress(req) {
@@ -366,6 +364,9 @@ function clientAddress(req) {
     return req.socket.remoteAddress || 'unknown';
 }
 
+// 限流键默认只用 socket 远端地址，不信任任何客户端头——x-session-id 由客户端控制，
+// 轮换它就能绕过限流；本机页面共享 127.0.0.1，因此共享 30/min 额度。
+// 只有显式开了 TAROT_TRUST_PROXY 时，clientAddress 才会去读代理头。
 function rateLimitKey(req) {
     return `${clientAddress(req)}|tarot-local`;
 }
@@ -714,9 +715,10 @@ async function handleChat(req, res) {
         method: 'POST',
         ...(PROVIDER.protocol === 'https:' ? { agent: PROVIDER.pinned ? agent : systemAgent } : {}),
         headers: upstreamHeaders(PROVIDER.format, upstreamBody),
-        // 客户端按输出预算动态放宽超时（6500 token 的凯尔特十字可达 260 秒），
+        // 客户端按输出预算动态放宽超时（7500 token 的凯尔特十字可达 300 秒），
         // 服务端必须比客户端更宽，否则前端还没超时、网关先被掐断。
-        timeout: 300000
+        // 360000 > AI.timeoutFor(7500) = 300000，留 60 秒余量。
+        timeout: 360000
     };
 
     // 任何路径（正常、上游中断、客户端中断、超时）都只响应一次；客户端已断开时不再写响应。
@@ -793,8 +795,8 @@ async function handleChat(req, res) {
             }
         });
         // 响应体迟迟不结束的兜底（请求级 timeout 只覆盖到响应头）。
-        // 必须大于前端按 max_tokens 计算出的预算（凯尔特 260s），否则长解读会被网关先掐断。
-        upRes.setTimeout(300000, () => { respond(504, { error: '网关响应超时' }); abortUpstream(); });
+        // 必须大于前端按 max_tokens 计算出的预算（凯尔特 7500 token → 300s），否则长解读会被网关先掐断。
+        upRes.setTimeout(360000, () => { respond(504, { error: '网关响应超时' }); abortUpstream(); });
     });
     activeUpstreams.add(up);
     up.on('close', () => activeUpstreams.delete(up));
