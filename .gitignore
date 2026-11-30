@@ -31,9 +31,13 @@ Thumbs.db
 # 课程交付物与审计工作区（体积大，不进版本库）
 audit-ux/
 audit-lab1/
+audit-r4/
 slides/
 hw/
 _lab1_guide.txt
+
+# AgentTeams 运行时状态（团队/任务/邮箱，属工具产物）
+.agent-teams/
 
 # 牌面母版与历史样张：README 声明不对外提供
 assets/cards/tarot-cards/

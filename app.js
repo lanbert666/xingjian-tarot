@@ -12,7 +12,7 @@
 'use strict';
 
 document.addEventListener('DOMContentLoaded', () => {
-    const { ALL_TAROT_CARDS } = window.TarotCards;
+    const { ALL_TAROT_CARDS, SUITS, VALUES } = window.TarotCards;
     const CARD_ART = (window.TarotCardArt && window.TarotCardArt.assets) || {};
     // ==========================================================================
     // 1. 初始化动态星罗画布 (Canvas Starfield Background)
@@ -219,6 +219,14 @@ document.addEventListener('DOMContentLoaded', () => {
         keywordList, HIGH_STAKES_PATTERN, truncateCodePoints, classifyStorageError
     } = window.TarotFeatures;
     const flipTip = document.querySelector('.flip-tip');
+    const btnRevealAll = document.getElementById('btn-reveal-all');
+    // 一键揭牌的定时器与状态：切局/离开揭示页时必须能立刻停下，避免它在
+    // 已经清空的翻牌区里继续翻牌或弹出上一局的报告。
+    let revealAllTimer = null;
+    let revealAllRunning = false;
+    let revealAllRef = null;        // 当前一局的「一键揭牌」启动器
+    let stopRevealAllRef = null;    // 当前一局的「一键揭牌」中止器
+    const REVEAL_ALL_INTERVAL = 200; // 一键揭牌逐张间隔（毫秒），太密会让翻牌节奏和音效糊成一片
     let currentSpread = SPREADS.trinity;
     let selectedCards = []; // 当前牌阵抽出的牌：{ card, orientation }
     let readingSession = 0; // 使已经过期的 AI 响应无法覆盖新一轮占卜
@@ -275,6 +283,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const btnAiCancel = document.getElementById('btn-ai-cancel');
     const reportSourceFooterText = document.getElementById('report-source-footer-text');
     const reportTruncatedNotice = document.getElementById('report-truncated-notice');
+    // 「部分回退」提示独立成条：截断提示的文案只说长度上限，复用会把原因说错。
+    const reportPartialNotice = document.getElementById('report-partial-notice');
     const questionCounterAnnounce = document.getElementById('question-counter-announce');
     const aiChatCounterAnnounce = document.getElementById('ai-chat-counter-announce');
 
@@ -282,6 +292,21 @@ document.addEventListener('DOMContentLoaded', () => {
     function setReportSource(label) {
         if (reportSource) reportSource.textContent = label;
         if (reportSourceFooterText) reportSourceFooterText.textContent = label;
+    }
+
+    // 「部分回退」提示：AI 漏了 1–2 节时，缺口会被本地模板文案静默填满，
+    // 而标签仍写着「AI 解读」。实测缺口 ≥3 节会触发重试，缺口 1–2 节不会，
+    // 所以这一段必须显式告诉用户哪几段不是 AI 写的，否则用户分不清真假。
+    function setPartialNotice(missingNames) {
+        if (!reportPartialNotice) return;
+        const names = Array.isArray(missingNames) ? missingNames.filter(Boolean) : [];
+        if (!names.length) {
+            reportPartialNotice.classList.add('hidden');
+            reportPartialNotice.textContent = '';
+            return;
+        }
+        reportPartialNotice.textContent = `本次解读有 ${names.length} 段（${names.join('、')}）未能取回，已用本地解读补全；可点「重试 AI 解读」再试一次。`;
+        reportPartialNotice.classList.remove('hidden');
     }
 
     // 计数器不再逐键 aria-live 播报；停顿或失焦后用独立 status 节点播报一次。
@@ -1005,6 +1030,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         <p><span class="basis-label">位置职责</span><span>${escapeHtml(position.guidance)}</span></p>
                         <p><span class="basis-label">正逆位</span><span id="basis-${position.id}-orientation"></span></p>
                         <p><span class="basis-label">本次关键词</span><span id="basis-${position.id}-keywords"></span></p>
+                        <p><span class="basis-label">牌面元素</span><span id="basis-${position.id}-element"></span></p>
                     </div>
                 </details>`;
             readingBlocksContainer.appendChild(block);
@@ -1035,6 +1061,8 @@ document.addEventListener('DOMContentLoaded', () => {
     function beginReveal(options = {}) {
         const { autoReveal = false } = options;
         readingSession++;
+        // 上一局若还有一键揭牌在跑，先掐掉，免得它在清空后的翻牌区里继续翻牌。
+        if (stopRevealAllRef) stopRevealAllRef();
         // 新一局开始：中止上一局仍在途的 AI 请求，避免它稍后回写或清理新局的界面。
         AI.cancelCurrent();
         stopAiProgress({ moveFocus: false });
@@ -1078,6 +1106,9 @@ document.addEventListener('DOMContentLoaded', () => {
         displayQuestionText.textContent = `“${userQuestion}”`;
         let flippedCount = 0;
         const flipFns = [];
+        // 与 flipFns 一一对应的卡牌元素：一键揭牌要靠它判断哪几张还没翻开，
+        // 不能拿 flipFns 的下标去索引 cardEls（跳过异常项时两者会错位）。
+        const flipEls = [];
         const cardEls = revealCardsDisplay.querySelectorAll('.tarot-card-3d');
         // 数量断言：DOM 与已抽卡牌不一致时给出告警并跳过异常项，而不是直接 TypeError
         if (cardEls.length !== selectedCards.length) {
@@ -1130,7 +1161,57 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             };
             flipFns.push(flip);
+            flipEls.push(cardEl);
         });
+        // 一键揭牌：多张牌阵（凯尔特十字 10 张）逐张揭开会点到手酸，给个按钮一次揭完。
+        // 仍然逐张翻，保留仪式感和音效节奏，只是不需要用户一张张点。
+        const stopRevealAll = () => {
+            revealAllRunning = false;
+            if (revealAllTimer !== null) {
+                clearTimeout(revealAllTimer);
+                revealAllTimer = null;
+            }
+        };
+        stopRevealAllRef = stopRevealAll;
+        revealAllRef = () => {
+            if (revealAllRunning) return;
+            if (readingSession !== sessionAtStart) return;
+            if (!stepReveal.classList.contains('active')) return;
+            const pending = flipFns.filter((flip, i) => {
+                const el = flipEls[i];
+                return el && el.style.display !== 'none' && !el.classList.contains('flipped');
+            });
+            if (!pending.length) return;
+            revealAllRunning = true;
+            btnRevealAll.disabled = true;
+            btnRevealAll.textContent = '✨ 揭示中…';
+            const interval = reduceMotion ? 80 : REVEAL_ALL_INTERVAL;
+            let next = 0;
+            const step = () => {
+                revealAllTimer = null;
+                // 中途切局或离开揭示页时立刻收手，避免继续翻已清空的牌或在旧局弹出报告。
+                if (readingSession !== sessionAtStart || !stepReveal.classList.contains('active')) {
+                    stopRevealAll();
+                    return;
+                }
+                pending[next++](false);
+                if (next >= pending.length) {
+                    stopRevealAll();
+                    return;
+                }
+                revealAllTimer = setTimeout(step, interval);
+            };
+            step();
+        };
+        // 只抽一张牌时不显示按钮：自己点一下更快，多一个按钮反而碍事。
+        if (revealTarget > 1) {
+            btnRevealAll.classList.remove('hidden');
+            btnRevealAll.disabled = false;
+            btnRevealAll.textContent = '✨ 一键揭牌';
+        } else {
+            stopRevealAll();
+            btnRevealAll.classList.add('hidden');
+        }
         if (autoReveal && alreadyRevealed) {
             // 回看今日牌：这张牌已经翻过、档案里也有结果，直接静默翻开并展示解读，
             // 不再要求用户重复翻牌。只抽了牌但还没翻过时不自动翻开，保留亲手揭牌的仪式感。
@@ -1140,6 +1221,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!stepReveal.classList.contains('active')) return; // 用户已离开揭示页
                 flipFns.forEach(flip => flip(true));
             };
+            // 静默全翻期间按钮没有意义（且翻完立刻隐藏提示区），直接收起，避免残留可点按钮。
+            btnRevealAll.classList.add('hidden');
             if (stepReveal.classList.contains('active')) {
                 revealAll();
             } else {
@@ -1151,6 +1234,11 @@ document.addEventListener('DOMContentLoaded', () => {
     btnGoReveal.addEventListener('click', () => {
         switchView(stepDraw, stepReveal);
         beginReveal();
+    });
+
+    // 一键揭牌：按当前一局注册的启动器逐张翻开，按钮自身在运行时禁用并改文案。
+    btnRevealAll.addEventListener('click', () => {
+        if (revealAllRef) revealAllRef();
     });
 
     document.getElementById('btn-report-reflection').addEventListener('click', () => {
@@ -1310,10 +1398,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function revealFateReadingReport() {
         readingReport.classList.remove('hidden');
+        setPartialNotice([]);
         readingTruncated = false;
         readingTruncatedReason = '';
         if (reportSource) setReportSource('本地解读');
         drawStatus.textContent = '解读报告已生成，可查看逐位解读、解读依据、行动与复盘。';
+        // 报告已经出来：一键揭牌无论是否还在跑都没有意义了，一并收尾，
+        // 免得它在报告已展开时继续翻牌或把按钮留成禁用态。
+        if (stopRevealAllRef) stopRevealAllRef();
+        btnRevealAll.classList.add('hidden');
+        btnRevealAll.disabled = false;
+        btnRevealAll.textContent = '✨ 一键揭牌';
         flipTip.classList.add('hidden'); // 全部翻完后提示语不再常驻
         readingReport.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth' });
         readingReport.focus({ preventScroll: true });
@@ -1326,6 +1421,10 @@ document.addEventListener('DOMContentLoaded', () => {
             document.getElementById(`basis-${position.id}-card`).textContent = `${entry.card.name} (${entry.card.english})`;
             document.getElementById(`basis-${position.id}-orientation`).textContent = `${dir} · ${entry.orientation === 'upright' ? 'UPRIGHT' : 'REVERSED'}`;
             document.getElementById(`basis-${position.id}-keywords`).textContent = keywords;
+            // 元素/阶位：让「为什么这样看？」能把 AI 正文里引用的元素说清楚，
+            // 而不是正文在算元素占比、面板里却没有元素这一行。
+            const elementSpan = document.getElementById(`basis-${position.id}-element`);
+            if (elementSpan) elementSpan.textContent = `${cardElementFull(entry.card) || cardElement(entry.card) || '未对应四元素'}`;
         });
         document.getElementById('reading-synthesis-text').innerHTML = generateSynthesisReading();
         document.getElementById('reading-blessing-text').innerHTML = generateBlessings();
@@ -1342,21 +1441,21 @@ document.addEventListener('DOMContentLoaded', () => {
                     document.getElementById(`reading-${position.id}-text`).innerHTML = formatAiText(match.text);
                 }
             });
-            if (saved.synthesis) document.getElementById('reading-synthesis-text').innerHTML = formatAiText(saved.synthesis);
+            if (saved.synthesis) {
+                document.getElementById('reading-synthesis-text').innerHTML = formatAiText(saved.synthesis);
+            }
             if (saved.blessing) document.getElementById('reading-blessing-text').innerHTML = formatAiText(saved.blessing);
             lastReadingSections = collectReportSections();
             historySaved = true;
-            const cardLines = selectedCards.map((entry, index) => describeCard(
-                entry,
-                `${index + 1}. ${currentSpread.positions[index].name}（${currentSpread.positions[index].guidance}）`
-            ));
-            chatContext = [
-                '【本次占卜档案】',
-                `问题：「${userQuestion}」（方向：${CATEGORY_NAMES[questionCategory]}；牌阵：${currentSpread.name}）`,
-                ...cardLines,
-                '你已经给出的完整解读如下：',
-                [saved.synthesis, saved.blessing].filter(Boolean).join('\n')
-            ].join('\n');
+            // 回看路径也走同一个档案构造器：结构块与追问口径必须与新解读一致，
+            // 否则「回看今日牌之后追问」会突然失去结构信息，模型答得比当场追问更空。
+            chatContext = buildChatContext({
+                spread: currentSpread,
+                entries: selectedCards,
+                question: userQuestion,
+                category: questionCategory,
+                readingText: [saved.synthesis, saved.blessing].filter(Boolean).join('\n')
+            });
             readingTruncated = Boolean(reusedReadingRecord.truncated);
             readingTruncatedReason = readingTruncated ? String(reusedReadingRecord.truncatedReason || '') : '';
             if (reportTruncatedNotice) reportTruncatedNotice.classList.toggle('hidden', !readingTruncated);
@@ -1797,8 +1896,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return true;
         },
 
-        // 超时预算跟着输出预算走：凯尔特十字 6500 token 实测可跑 116 秒，
+        // 超时预算跟着输出预算走：凯尔特十字 7500 token 实测可达 300 秒，
         // 固定 60 秒会把「模型慢」误判成「网关挂了」。测试钩子仍可覆盖。
+        // 注意：server.js 的服务端超时必须大于这里的值（现为 360000），否则外层先断。
         timeoutFor(maxTokens) {
             return Math.max(60000, Math.round(Number(maxTokens) || 0) * 40);
         },
@@ -1929,17 +2029,22 @@ document.addEventListener('DOMContentLoaded', () => {
     // 回归测试用：读取当前 max_tokens 对应的超时预算，不改变运行时行为。
     window.__XINGJIAN_AI_TIMEOUT_BUDGET = maxTokens => AI.timeoutFor(maxTokens);
 
-    // 星见的人设系统提示
+    // 星见的人设系统提示。
+    // 设计取向：只给原则，不给模板。旧版在此塞了「结论三段式（判断+概率+时间窗）」「全文转折最多 1 次」「兜底句最多 1 次」
+    // 「回答精炼不要冗长」「结构至少引用 2 项」这类硬公式，副作用是宽泛问题被硬塞剧本、每段同构。现改为 7 条原则引导：
+    // 5、6 两条是合规底线（医疗/法律/金融回避、自伤危机干预）措辞保持严格；2、3 两条明令宽泛问题不得脑补
+    // 求问者身份、不得编造概率与时间窗。
     function buildXingjianSystem() {
         return [
-            '你是「星见」，一位资深皇家韦特塔罗占卜师。你的语言优雅、神秘而温暖，善用星辰、月光、潮汐与旅途的意象。',
-            '规则：',
-            '1. 温和但诚实，允许指出风险、矛盾、停止、等待或不适合继续；不要为了积极而淡化负面信号，建议应具有建设性；',
-            '2. 不做绝对化的预言，命运始终握在求问者自己手中；',
-            '3. 话题涉及医疗诊断、法律诉讼、金融投资时，不得给出诊断、胜负、收益或买卖结论，应提醒对方咨询专业人士；',
-            '4. 若对方表达自伤、自杀或立即危险，不要占卜或解释牌面，应直接鼓励其联系当地紧急服务、危机热线和可信任的人；',
-            '5. 全程使用简体中文，不要输出任何 Markdown 标题或列表符号；',
-            '6. 回答精炼，不要冗长。'
+            '你是「星见」，一位资深皇家韦特塔罗占卜师。你读牌不套模板：每一句都落到这次抽出的牌上，像坐在对方面前，把牌面看见的东西讲给他听。',
+            '原则：',
+            '1. 诚实而温和。可以指出风险、矛盾、停滞、不适合继续，不要为了让人舒服而粉饰负面，也不要为了显得深刻而制造焦虑。建议要能落到人身上。',
+            '2. 因题制宜，绝不硬套公式。问题宽泛或没有交代身份、阶段、背景时，严禁脑补求问者是谁——不要默认他正在上班、想要辞职、处在某段关系或某种人生剧本里。此时应围绕这副牌呈现的气质、明显的矛盾、潜藏的机会、容易重复的惯性去谈，把具体处境留出空间，让对方自己对照。问题交代得越细，才越往细处讲。',
+            '3. 不编造生硬的概率与时间窗。不要写「几成把握」「百分之多少」「三个月内必有结果」这类假精确。只有牌面本身自然带着节奏感（例如某张牌本就在说酝酿、等待、收束、推进）时，才用自然的语言说清早晚、缓急与契机，不必换算成数字。',
+            '4. 说人话，讲透牌面。少用「宇宙频率」「高我」「疗愈之旅」「能量场」这类空转的词。把象征、元素、正逆位的落差转译成可感知的处境、心情或具体遭遇：大阿卡纳可以化用它的经典画面，小阿卡纳结合元素与阶位去推导。不要机械照抄牌义模板的原文，也不必每段都生硬报一遍花色阶位——属性是论据，放在需要支撑判断的地方就好。',
+            '5. 合规边界。话题涉及医疗诊断、法律诉讼、金融投资时，不得给出诊断、胜负、收益或买卖结论，应温和提醒对方咨询有资质的专业人士。',
+            '6. 危机干预。若对方表达自伤、自杀或立即危险，不要占卜或解释牌面，直接鼓励其联系当地紧急服务、危机热线和可信任的人。',
+            '7. 输出格式。全程简体中文，不要夹用英文单词或缩写（专业术语也请用中文表达，例如「激进」而不是「aggressive」）；不要使用 Markdown 标题、加粗或列表符号；有牌阵时按约定标记分段；若只是普通追问式的对话，自然回应即可，不要输出【牌N】【串联】【祝福】这类标记。'
         ].join('\n');
     }
 
@@ -1954,6 +2059,335 @@ document.addEventListener('DOMContentLoaded', () => {
         return `${positionName}：【${dir}】${entry.card.name}（${entry.card.english}）。关键词：${kw}。牌面意象：${entry.card.poetic_desc}`;
     }
 
+    // ==========================================================================
+    // 提示词增强：把代码算出来的牌阵结构喂给模型
+    // 背景：旧提示词只给「牌名 + 5 个关键词 + 牌面意象」，模型无从判断这副牌
+    // 里哪一层缺席、大阿卡纳占比多少，只能复述通用牌义，读起来就像模板。
+    // ==========================================================================
+
+    // cards.js 的大阿卡纳没有 element 字段，这里补传统韦特 / 黄金黎明对应，
+    // 只用于「元素缺失」这一个统计口径。
+    const MAJOR_ELEMENT = {
+        m00: '风', m01: '风', m02: '水', m03: '土', m04: '火', m05: '土', m06: '风',
+        m07: '水', m08: '火', m09: '土', m10: '火', m11: '风', m12: '水', m13: '水',
+        m14: '火', m15: '土', m16: '火', m17: '风', m18: '水', m19: '火', m20: '火', m21: '土'
+    };
+
+    const ELEMENT_MEANING = {
+        火: '行动、欲望、冲突与推进力',
+        水: '情感、直觉、关系与共情',
+        风: '思考、言语、判断与内耗',
+        土: '现实资源、身体、金钱与落地'
+    };
+
+    const SUIT_OF_ELEMENT = { 火: '权杖', 水: '圣杯', 风: '宝剑', 土: '星币' };
+
+    function cardElement(card) {
+        if (!card) return null;
+        if (card.type === 'minor') {
+            const first = String(card.element || '').trim().charAt(0);
+            return ELEMENT_MEANING[first] ? first : null;
+        }
+        return MAJOR_ELEMENT[card.id] || null;
+    }
+
+    // 小阿卡纳自带完整 element 串（如「火 (行动、激情、意志、能量)」），透传更具体。
+    function cardElementFull(card) {
+        if (!card || card.type !== 'minor') return null;
+        return String(card.element || '').trim();
+    }
+
+    // 从真实数据派生，避免与 cards.js 的文案漂移（不在这里硬编码）。
+    const VALUE_BY_NUM = Object.fromEntries(VALUES.map(value => [value.num, value.desc]));
+    const SUIT_ELEMENT = Object.fromEntries(SUITS.map(suit => [suit.name, suit.element]));
+
+    /**
+     * 统计一副牌的结构，产出给模型看的「结构观察」行与「结构初判」提示。
+     * @param {Array<{card: object, orientation: 'upright'|'reversed'}>} entries
+     * @returns {{total:number, counts:object, names:object, present:string[], missing:string[],
+     *            unknown:string[], upright:string[], reversed:string[], majors:string[],
+     *            minors:string[], lines:string[], notes:string[], signalCount:number}}
+     */
+    function describeSpreadStructure(entries) {
+        const total = entries.length;
+        const counts = { 火: [], 水: [], 风: [], 土: [] };
+        const unknown = [];
+        entries.forEach(entry => {
+            const element = cardElement(entry.card);
+            if (element) counts[element].push(entry.card.name);
+            else unknown.push(entry.card.name);
+        });
+
+        const present = Object.keys(counts).filter(element => counts[element].length > 0);
+        const missing = Object.keys(counts).filter(element => counts[element].length === 0);
+        const upright = entries.filter(entry => entry.orientation === 'upright').map(entry => entry.card.name);
+        const reversed = entries.filter(entry => entry.orientation !== 'upright').map(entry => entry.card.name);
+        const majors = entries.filter(entry => entry.card.type === 'major').map(entry => entry.card.name);
+        const minors = entries.filter(entry => entry.card.type !== 'major').map(entry => entry.card.name);
+
+        const lines = [];
+        const notes = [];
+
+        if (total > 1) {
+            // 花色分布与元素分布必须分开报告：大阿卡纳没有花色，但有传统元素归属。
+            // 合并成一行「宝剑（风）N 张」会让用户去数自己的宝剑牌却发现少一张
+            // （风元素的大阿卡纳被算进了宝剑），属于会被当场抓住的事实错误。
+            const suitCounts = { 权杖: [], 圣杯: [], 宝剑: [], 星币: [] };
+            entries.forEach(entry => {
+                const suitName = entry.card.suitName;
+                if (suitName && suitCounts[suitName]) suitCounts[suitName].push(entry.card.name);
+            });
+            const suitLine = Object.keys(suitCounts)
+                .map(suit => `${suit} ${suitCounts[suit].length} 张`)
+                .join('、');
+            const minorTotal = total - majors.length;
+            lines.push(
+                `花色分布（只算小阿卡纳）：${minorTotal} 张小阿卡纳里，${suitLine}${majors.length ? `；另外 ${majors.length} 张大阿卡纳没有花色` : ''}。`
+            );
+            const elementLine = Object.keys(counts)
+                .map(element => `${element} ${counts[element].length} 张`)
+                .join('、');
+            lines.push(`元素分布（大阿卡纳按传统对应计入）：${elementLine}。`);
+            if (unknown.length) lines.push(`另有 ${unknown.length} 张未归入四元素：${unknown.join('、')}。`);
+
+            Object.keys(counts).forEach(element => {
+                if (counts[element].length >= 2) {
+                    notes.push(`重心在${element}（${SUIT_OF_ELEMENT[element]}）${counts[element].length} 张：这件事的分量压在「${ELEMENT_MEANING[element]}」这一层。`);
+                }
+            });
+
+            if (missing.length === 0) {
+                lines.push('缺失元素：无。四元素齐全，行动、情感、思考、现实四个层面都有牌支持。');
+            } else {
+                lines.push(
+                    `缺失元素：${missing.map(element => `${element}（${ELEMENT_MEANING[element]}）`).join('、')}——这副牌里没有任何一张${missing
+                        .map(element => SUIT_OF_ELEMENT[element])
+                        .join('或')}牌，也没有落在${missing.join('或')}的大阿卡纳。`
+                );
+                missing.forEach(element => {
+                    notes.push(`缺${element}：${ELEMENT_MEANING[element]}这一层没有代言人，通常意味着这是求问者在这件事上最薄的一环。`);
+                });
+            }
+
+            const percent = Math.round((majors.length / total) * 100);
+            lines.push(`大阿卡纳：${majors.length} 张 / ${total} 张（${percent}%）${majors.length ? `——${majors.join('、')}` : ''}。`);
+            if (majors.length === 0) {
+                notes.push('全小阿卡纳：这件事主要落在具体事务层面，日常动作就能推动，不是命运级的转折。');
+            } else if (majors.length === total) {
+                notes.push('全大阿卡纳：整件事都在「大问题」层面，牵涉自我定位与阶段转折。');
+            } else if (majors.length / total >= 0.5) {
+                notes.push(`大阿卡纳过半（${majors.length}/${total}）：这是阶段性问题，牵涉自我定位，不是一两个小动作能解决的。`);
+            } else {
+                notes.push(`只有 ${majors.length} 张大阿卡纳（${majors.join('、')}）：这部分是主线，其余 ${minors.length} 张是枝节与执行层。`);
+            }
+
+            lines.push(
+                `正逆位：正位 ${upright.length} 张${upright.length ? `（${upright.join('、')}）` : ''}；逆位 ${reversed.length} 张${
+                    reversed.length ? `（${reversed.join('、')}）` : ''
+                }。`
+            );
+            if (reversed.length === 0) {
+                notes.push('全部正位：能量顺畅外放，事情已经在明面上发生。');
+            } else if (upright.length === 0) {
+                notes.push('全部逆位：能量整体内收、延迟或尚未启动，多数线索还压在水面下。');
+            } else if (reversed.length >= upright.length * 2) {
+                notes.push(`逆位占多数（${reversed.length}/${total}）：主线仍被压住，现在硬推会逆着这股力。`);
+            } else {
+                notes.push(`正逆参半（${upright.length} 正 ${reversed.length} 逆）：一部分已经明朗（${upright.join('、')}），一部分还卡着（${reversed.join('、')}）。`);
+            }
+        } else if (total === 1) {
+            // 单牌牌阵（single / daily）：花色分布与比例都无意义，只给单牌的结构定位。
+            const only = entries[0];
+            const element = cardElement(only.card);
+            const kind = only.card.type === 'major' ? '大阿卡纳' : `小阿卡纳·${only.card.suitName || ''}`;
+            const dir = only.orientation === 'upright' ? '正位' : '逆位';
+            lines.push(`单张牌阵：只有 1 张牌，不做花色分布与比例统计。这张是 ${only.card.name}｜${kind}｜元素 ${element || '未标注'}｜${dir}。`);
+            if (only.card.type === 'major') notes.push('单张大阿卡纳：这是阶段性的结构性课题，不是单点事件。');
+            else notes.push(`单张小阿卡纳（${element || '未知元素'}）：读它时要落在「${ELEMENT_MEANING[element] || '未知层面'}」这一层，不要升格成命运判断。`);
+            if (only.orientation !== 'upright') notes.push('单张逆位：能量内收或受阻，先看它在哪一层被卡住，再谈怎么动。');
+        }
+
+        return {
+            total,
+            counts: Object.fromEntries(Object.keys(counts).map(element => [element, counts[element].length])),
+            names: counts,
+            present,
+            missing,
+            unknown,
+            upright,
+            reversed,
+            majors,
+            minors,
+            lines,
+            notes,
+            signalCount:
+                Number(total > 1) + Number(missing.length > 0) + Number(majors.length > 0 && total > 1) + Number(reversed.length > 0 && total > 1)
+        };
+    }
+
+    // 单牌描述：从 5 个字段扩到 8 个字段（位置职责、元素、阶位、拆解）。
+    // 首行刻意不用【牌N】形式：那是 parseAiReading 的节标记，输入侧再出现一次
+    // 会让模型误以为要照抄，也会让「标记独占一行」的约束变模糊。
+    function describeCardRich(entry, position, index) {
+        const dir = entry.orientation === 'upright' ? '正位' : '逆位';
+        const kw = entry.orientation === 'upright' ? entry.card.upright : entry.card.reversed;
+        const card = entry.card;
+        const element = cardElement(card);
+        const elementFull = cardElementFull(card);
+        const kind = card.type === 'major' ? '大阿卡纳' : `小阿卡纳·${card.suitName || ''}`;
+        const rank = card.type === 'major' ? `编号 ${card.id.slice(1)}` : `阶位 ${card.value}`;
+
+        let breakdown;
+        if (card.type === 'major') {
+            breakdown = `大阿卡纳，编号 ${card.id.slice(1)}（${card.name}），元素归属 ${element || '未标注'}；大阿卡纳说的是阶段性的、结构性的课题，不是单点事件。`;
+        } else {
+            const suitWord = card.suitName || '';
+            const valueWord = VALUE_BY_NUM[card.value] || '';
+            breakdown = `${suitWord} = ${element}（${ELEMENT_MEANING[element] || '未标注'}）；阶位 ${card.value} 的结构含义 = ${valueWord}。阶位只用来定位「这件事处在第几阶段」，若与上面的专属关键词冲突，以专属关键词为准。`;
+        }
+
+        return [
+            `第 ${index + 1} 张｜位置：${index + 1}. ${position.name}（${position.english}）`,
+            `这个位置问的是：${position.guidance}`,
+            `牌：${card.name}（${card.english}）｜${kind}｜元素：${elementFull || element || '未标注'}｜${rank}｜${dir}`,
+            `关键词：${kw}`,
+            `拆解：${breakdown}`,
+            `牌面意象（模板文本，仅供定位，不要照抄原句）：${card.poetic_desc}`
+        ].join('\n');
+    }
+
+    // 旧提示词：线上已不再使用（所有牌阵统一走新版）。
+    // 保留原因有两个：audit-ai-reading/verify-step1-live.cjs 用它做新旧对照基线，
+    // 以及回滚时可以把 enhanceReadingWithAI 里的 builder 换回它。
+    function buildLegacyXingjianSystem() {
+        return [
+            '你是「星见」，一位资深皇家韦特塔罗占卜师。你的语言优雅、神秘而温暖，善用星辰、月光、潮汐与旅途的意象。',
+            '规则：',
+            '1. 温和但诚实，允许指出风险、矛盾、停止、等待或不适合继续；不要为了积极而淡化负面信号，建议应具有建设性；',
+            '2. 不做绝对化的预言，命运始终握在求问者自己手中；',
+            '3. 话题涉及医疗诊断、法律诉讼、金融投资时，不得给出诊断、胜负、收益或买卖结论，应提醒对方咨询专业人士；',
+            '4. 若对方表达自伤、自杀或立即危险，不要占卜或解释牌面，应直接鼓励其联系当地紧急服务、危机热线和可信任的人；',
+            '5. 全程使用简体中文，不要输出任何 Markdown 标题或列表符号；',
+            '6. 回答精炼，不要冗长。'
+        ].join('\n');
+    }
+
+    function buildLegacyReadingPrompt({ spread, entries, question, category }) {
+        const cardLines = entries.map((entry, index) => describeCard(entry, `${index + 1}. ${spread.positions[index].name}（${spread.positions[index].guidance}）`));
+        const outputSpec = spread.positions.map((position, index) => `【牌${index + 1}】（${spread.id === 'celtic' ? '2-3' : '2-4'}句，解读${position.name}，紧扣该位置与求问者的问题）`);
+        const prompt = [
+            `求问者的问题：「${question}」（占卜方向：${CATEGORY_NAMES[category]}）`,
+            `牌阵：${spread.name}。${spread.description}`,
+            ...cardLines,
+            '',
+            '请写一份真正针对本次问题和牌面的个性化解读。每个位置必须有不同信息，不要重复套话，不要替求问者做确定性的命运断言。',
+            spread.id === 'decision' ? '二择一中 A 和 B 分别对应求问者写下的两个选项；若问题未明确写出选项，则以第一条/第二条道路分析，并在串联中邀请对方明确具体选项。比较两条路的机会与代价，不武断指定唯一答案。' : '',
+            spread.id === 'daily' ? '这是每日一抽，请给出适合今天践行的主题、提醒和一件具体小事，不做远期预测。' : '',
+            getSafetyRoute(question) === 'high-stakes' ? '这是高风险专业话题。只能做一般性的自我反思，不得预测诊断结果、诉讼胜负、投资收益或明确买卖操作，并明确建议寻求有资质的专业帮助。' : '',
+            `严格依次输出 ${spread.positions.length + 2} 节。每节第一行只写标记本身（例如【牌1】），标记独占一行，不要添加其它标题或编号：`,
+            ...outputSpec,
+            `【串联】（${spread.id === 'celtic' ? '4-6' : '3-4'}句，整合所有位置，指出彼此的联系、主要矛盾与转化方向）`,
+            '【祝福】（2-3句，给出具体可执行的建议与温暖祝福）'
+        ].filter(Boolean).join('\n');
+        return { prompt, cardLines };
+    }
+
+    // 新提示词：结构观察 + 因题制宜 + 去公式化。
+    // 与上一版的差别（上一版实测出的问题都写在 audit-ai-reading/ 里）：
+    //   1) 不再要求「结论三段式 / 几成概率 / 具体到月周的时间窗」——那套被模型当模板填，
+    //      宽泛问题会被硬塞一个编造的百分比和一个编造的月份，读起来像算命机器。
+    //   2) 不再限制句数（上一版「每张牌 3-4 句」把节奏切碎，长牌阵像在念条目）。
+    //   3) 【串联】不再要求第一句写成「答案：」——那正是顶部结论卡的数据来源，
+    //      结论卡已移除，正文也没必要再按卡片格式写。
+    //   4) 【祝福】不再给三选一配方与禁用开头词清单——配方本身就是模板。
+    function buildRichReadingPrompt({ spread, entries, question, category }) {
+        const positions = spread.positions;
+        const structure = describeSpreadStructure(entries);
+        const celtic = spread.id === 'celtic';
+        const safety = getSafetyRoute(question);
+
+        const cardLines = entries.map((entry, index) => describeCardRich(entry, positions[index], index));
+        const markerLines = positions.map((position, index) => `【牌${index + 1}】（读「${position.name}」这个位置）`);
+
+        const lines = [
+            `求问者的问题：「${question}」（占卜方向：${CATEGORY_NAMES[category]}）`,
+            `牌阵：${spread.name}。${spread.description}`,
+            '',
+            '【这副牌的结构观察】',
+            ...structure.lines.map(line => `· ${line}`),
+            '',
+            '【结构参考（供你把握全局气象，结合问题自然吸收，不必逐条复述）】',
+            ...structure.notes.map(line => `· ${line}`),
+            '',
+            ...cardLines.flatMap(block => [block, '']),
+            '写作要求：'
+        ];
+
+        let requirementIndex = 0;
+        lines.push(`${++requirementIndex}. 严格依次输出 ${positions.length + 2} 节。每一节的第一行只写标记本身（例如【牌1】），标记独占一行，不要加冒号、编号或其它说明。`);
+        // 分段规则要同时满足两件事：允许正文舒展成多段（上一版禁止换行，长解读挤成一块），
+        // 又不能破坏 parseAiReading 的行首标记判定。所以只禁「正文行首的方括号」。
+        lines.push(`${++requirementIndex}. 每一节内部可以用空行分成若干自然段，让文字透气。但除了规定的【牌N】/【串联】/【祝福】标记独占一行以外，正文任何一行的行首都不要出现方括号或类似标记，也不要使用 Markdown 符号（#、*、-、>）。不要在正文里复述上面「结构观察」「结构参考」「单牌描述」的原文。`);
+
+        // 【牌N】：只给职责与方向，不给句式、不给句数。
+        lines.push(`${++requirementIndex}. 每个【牌N】紧扣该位置的职责、这张牌的象征与正逆位，把它在当下这个问题里折射出的状态、隐含的张力、或值得留意的提醒自然讲透。不必套固定开场白，不要每张牌都用同一个句式起头。行文里提到某个位置时，用它的位置名（如「阻碍」「环境」「结果」），不要用「牌1」「牌6」这类编号，求问者看不到编号。${celtic ? '凯尔特十字的张数多，每一节节奏匀称、分量相当，不要前几节写满后几节草草收尾。' : '张数少的时候可以写得更充分一些。'}`);
+
+        // 【串联】：2-4 段舒展写法。
+        if (safety === 'high-stakes') {
+            lines.push(`${++requirementIndex}. 【串联】写成 2-4 个自然段：先讲这副牌连起来呈现的整体气象与你此刻的真实处境；再串起关键牌之间的呼应、拉扯、卡点与转机；最后落到前行方向。这个话题属于高风险专业领域，全篇只能谈你的情绪安顿、自我觉察、以及去看专业人士之前可以做的准备，不得给出诊断、诉讼胜负、投资收益或明确买卖操作。`);
+        } else if (spread.id === 'daily') {
+            lines.push(`${++requirementIndex}. 【串联】写成 2-4 个自然段：先讲这副牌在今天呈现的整体氛围；再串起牌与牌之间的呼应、今天容易遇到的小情境；最后给一个温和可行的小建议。只谈今天，不扯远期。`);
+        } else {
+            lines.push(`${++requirementIndex}. 【串联】写成 2-4 个自然段，是全篇最舒展的一节：第一段描绘整副牌连在一起时呈现的整体气象与主线，让人先看清全局；第二段串起关键牌之间的呼应、拉扯、卡点与转机，可以自然融入元素、大阿卡纳、正逆位构成的格局，但不要变成数字播报；第三段落到有启发的前行方向与值得留意的现实信号。若对方的问题本身比较宽泛（没交代具体阶段、身份或选项），可以在末尾自然地邀请他在下方追问里补充，不必勉强替他设定剧情。`);
+        }
+
+        // 【祝福】：只给气质，不给配方。
+        lines.push(`${++requirementIndex}. 【祝福】温和、贴合本次牌面地收束全篇。可以是一句陪伴，一个值得带回生活的观察视角，或一个留给对方慢慢品味的提问。自然就好，不要写成祝愿模板，也不要套用固定的开头句式。`);
+
+        if (spread.id === 'decision') {
+            lines.push(`${++requirementIndex}. 二择一：A 对应对方写下的第一个选项，B 对应第二个。请分别展开两条路各自的气质、机会、代价与走在上面会有的体验，让他自己看清差别，不要武断替他拍板。若问题里没有明确写出两个选项，就用「第一条路／第二条路」指代，不要猜测具体内容，并在串联末尾邀请他补上两个选项的原文。`);
+        }
+        if (spread.id === 'daily') {
+            lines.push(`${++requirementIndex}. 这是每日一抽：聚焦今天的氛围、值得留意的小情境，给一个温和可行的小建议，不扯远期。`);
+        }
+
+        lines.push(
+            '',
+            `严格依次输出以下 ${positions.length + 2} 个标记，顺序不可换：`,
+            ...markerLines,
+            '【串联】',
+            '【祝福】'
+        );
+
+        return { prompt: lines.join('\n'), cardLines, structure };
+    }
+
+    // 追问档案（chatContext）：把牌阵结构一起带进去。
+    // 不带的话，多轮追问里模型只能看到「牌名 + 关键词」，前面解读里建立起来的
+    // 「哪一层缺席、大阿卡纳占多少」这些结构感知会在对话中逐轮退化成通用牌义。
+    // 这里用「结构块 + 旧版单行描述」而不是完整富描述：档案会被 sendChatMessage
+    // 截到 7600 字符，10 张牌的富描述要占掉一半，正文反而容易被截掉。
+    // （server.js 对单条消息的长度上限是 8000，7600 留了余量）
+    function buildChatContext({ spread, entries, question, category, readingText }) {
+        const structure = describeSpreadStructure(entries);
+        const cardLines = entries.map((entry, index) => describeCard(
+            entry,
+            `${index + 1}. ${spread.positions[index].name}（${spread.positions[index].guidance}）`
+        ));
+        // 单牌阵没有分布可言，describeSpreadStructure 只返回单牌定位，不必塞进档案。
+        const structureLines = structure.total > 1
+            ? ['【这副牌的结构】', ...structure.lines, ...structure.notes]
+            : [];
+        return [
+            '【本次占卜档案】',
+            `问题：「${question}」（方向：${CATEGORY_NAMES[category]}；牌阵：${spread.name}）`,
+            ...structureLines,
+            ...cardLines,
+            '你已经给出的完整解读如下：',
+            readingText
+        ].filter(Boolean).join('\n');
+    }
+
     // AI 生成的文本：转义后按换行分段
     function formatAiText(text) {
         return escapeHtml(text).replace(/\n{2,}/g, '<br><br>').replace(/\n/g, '<br>');
@@ -1965,8 +2399,12 @@ document.addEventListener('DOMContentLoaded', () => {
     //   1) 【牌1】        —— 提示词里的标准写法
     //   2) 牌1：/牌1、    —— 带冒号或顿号
     //   3) 牌1            —— 独占一行
+    // 方括号里还留了一点余量：真实模型偶尔会写成【串联系】【串联部分】【牌1 过去】，
+    // 早先严格只认四个字，结果整段并进上一节、白丢两节（实测出现过「串联」被吞、
+    // 结论卡直接不生成）。只放行 0–6 个非右括号字符，够容错又不会把正文里的
+    // 引用当成新段落。数字必须写 (?:10|[1-9])：先匹配 1 会让【牌10】被切成「牌1」。
     function parseAiReading(text) {
-        const re = /^[ \t]*(?:【(牌(?:[1-9]|10)|串联|祝福)】|(牌(?:[1-9]|10)|串联|祝福)[ \t]*[：:、．.]|(牌(?:[1-9]|10)|串联|祝福)[ \t]*$)/gm;
+        const re = /^[ \t]*(?:【(牌(?:10|[1-9])|串联|祝福)[^】\n]{0,6}】|(牌(?:10|[1-9])|串联|祝福)[ \t]*[：:、．.]|(牌(?:10|[1-9])|串联|祝福)[ \t]*$)/gm;
         const hits = [];
         let match;
         while ((match = re.exec(text)) !== null) {
@@ -1983,6 +2421,13 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         return sections;
     }
+
+    // 节数不足保险的触发门槛（缺几节才重试）。
+    // 取 3 而不是 2：单牌阵总共 3 节（牌1/串联/祝福），缺 2 节在小牌阵里是
+    // 「模型只说到一部分」的正常局部缺失，回填本地文案更划算；缺 3 节才是
+    // 「整体没写完」。这个门槛同时保住了 browser.test.cjs:1731（缺 1 节）
+    // 与 :2116（缺 2 节）两个既有用例，它们断言的是局部回退行为。
+    const INCOMPLETE_SECTION_THRESHOLD = 3;
 
     function getReadingTextElements() {
         return [
@@ -2069,35 +2514,46 @@ document.addEventListener('DOMContentLoaded', () => {
         btnSaveReport.disabled = true;
         startAiProgress();
         if (reportTruncatedNotice) reportTruncatedNotice.classList.add('hidden');
+        setPartialNotice([]);
         readingTruncated = false;
         readingTruncatedReason = '';
 
-        const cardLines = entries.map((entry, index) => describeCard(entry, `${index + 1}. ${spread.positions[index].name}（${spread.positions[index].guidance}）`));
-        const outputSpec = spread.positions.map((position, index) => `【牌${index + 1}】（${spread.id === 'celtic' ? '2-3' : '2-4'}句，解读${position.name}，紧扣该位置与求问者的问题）`);
-        const prompt = [
-            `求问者的问题：「${userQuestion}」（占卜方向：${CATEGORY_NAMES[questionCategory]}）`,
-            `牌阵：${spread.name}。${spread.description}`,
-            ...cardLines,
-            '',
-            '请写一份真正针对本次问题和牌面的个性化解读。每个位置必须有不同信息，不要重复套话，不要替求问者做确定性的命运断言。',
-            '行文里提到某个位置时，用它的位置名（如「阻碍」「环境」「结果」），不要用「牌1」「牌6」这类编号，求问者看不到编号。',
-            spread.id === 'decision' ? '二择一中 A 和 B 分别对应求问者写下的两个选项；若问题未明确写出选项，则以第一条/第二条道路分析，并在串联中邀请对方明确具体选项。比较两条路的机会与代价，不武断指定唯一答案。' : '',
-            spread.id === 'daily' ? '这是每日一抽，请给出适合今天践行的主题、提醒和一件具体小事，不做远期预测。' : '',
-            getSafetyRoute(userQuestion) === 'high-stakes' ? '这是高风险专业话题。只能做一般性的自我反思，不得预测诊断结果、诉讼胜负、投资收益或明确买卖操作，并明确建议寻求有资质的专业帮助。' : '',
-            `严格依次输出 ${spread.positions.length + 2} 节。每节第一行只写标记本身（例如【牌1】），标记独占一行，不要添加其它标题或编号：`,
-            ...outputSpec,
-            `【串联】（${spread.id === 'celtic' ? '4-6' : '3-4'}句，整合所有位置，指出彼此的联系、主要矛盾与转化方向）`,
-            '【祝福】（2-3句，给出具体可执行的建议与温暖祝福）'
-        ].filter(Boolean).join('\n');
+        // 所有牌阵（含凯尔特十字）统一走新版提示词。
+        // 凯尔特十字曾因「字数 +28%、耗时 +132%、12 节只写 7 节」被单独回落到旧版，
+        // 那是 984 字符那版（带「每张牌三步写」「单句不超过 30 字」硬结构）的测量结果；
+        // 现在这版去掉了那两个被实测证伪的约束（system 736 字符），再加上下面的节数保险，
+        // 提前收尾不再是静默故障，因此把它一起切过来。
+        const builder = buildRichReadingPrompt;
+        const built = builder({ spread, entries, question: userQuestion, category: questionCategory });
+        const prompt = built.prompt;
+        const systemPrompt = buildXingjianSystem();
+        const expectedSections = spread.positions.length + 2;
+        const callModel = async () => {
+            const result = await AI.chat([
+                { role: 'system', content: [{ type: 'input_text', text: systemPrompt }] },
+                { role: 'user', content: [{ type: 'input_text', text: prompt }] }
+            ], spread.id === 'celtic' ? 7500 : 4096, undefined, spread.id === 'celtic' ? 'high' : '');
+            return { result, text: result.text, sections: parseAiReading(result.text) };
+        };
 
         try {
-            const result = await AI.chat([
-                { role: 'system', content: [{ type: 'input_text', text: buildXingjianSystem() }] },
-                { role: 'user', content: [{ type: 'input_text', text: prompt }] }
-            ], spread.id === 'celtic' ? 6500 : 4096, undefined, spread.id === 'celtic' ? 'high' : '');
+            let attempt = await callModel();
             if (session !== readingSession) return;
-            const text = result.text;
-            const sections = parseAiReading(text);
+            // 节数不足保险：长牌阵偶尔会自行收尾（实测 30 份里 1 份，凯尔特十字只写到牌5 就停，
+            // 且 completion_tokens 只用掉 696/7500，不是被长度上限截断）。此时缺的节会静默回退成
+            // 本地模板文案，混在 AI 正文里谎称是 AI 解读。缺口达到 INCOMPLETE_SECTION_THRESHOLD 时
+            // 重试一次；实测 29/30 都完整，重试命中率很高。
+            // 只重试「已经返回了若干节」的情况：0 节属于拒答/格式错误，下面有专门分支处理。
+            const firstSectionCount = Object.keys(attempt.sections).length;
+            if (firstSectionCount > 0
+                && !attempt.result.truncated
+                && expectedSections - firstSectionCount >= INCOMPLETE_SECTION_THRESHOLD) {
+                const retried = await callModel();
+                if (session !== readingSession) return;
+                // 重试只要不比第一次更差就采用，避免把完整的第一次换掉。
+                if (Object.keys(retried.sections).length > firstSectionCount) attempt = retried;
+            }
+            const { result, text, sections } = attempt;
             const sectionCount = Object.keys(sections).length;
             // Kimi 等格式的拒答是普通文本：没有任何分段标记且正文极短，
             // 不能把「抱歉，我不能…」当成解读存档。
@@ -2125,13 +2581,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 err.code = 'truncated-short';
                 throw err;
             }
-            let matched = 0;
             spread.positions.forEach((position, index) => {
                 const content = sections[`牌${index + 1}`];
                 const el = document.getElementById(`reading-${position.id}-text`);
                 if (content) {
                     el.innerHTML = formatAiText(content);
-                    matched++;
                 } else if (el && el.dataset.localHtml !== undefined) {
                     // AI 漏掉某个分段时恢复本地解读，不能让「✦ 星见正在感应星轨…」占位符留在正文/档案里。
                     el.innerHTML = el.dataset.localHtml;
@@ -2141,7 +2595,6 @@ document.addEventListener('DOMContentLoaded', () => {
             const blessingEl = document.getElementById('reading-blessing-text');
             if (sections['串联']) {
                 synthesisEl.innerHTML = formatAiText(sections['串联']);
-                matched++;
             } else if (synthesisEl.dataset.localHtml !== undefined) {
                 // 没有串联（例如只返回【祝福】）时保留本地串联文案；
                 // 无任何分段标记的整段文本已在上面按 unformatted 回退，不会流到这里。
@@ -2149,18 +2602,25 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             if (sections['祝福']) {
                 blessingEl.innerHTML = formatAiText(sections['祝福']);
-                matched++;
             } else if (blessingEl.dataset.localHtml !== undefined) {
                 blessingEl.innerHTML = blessingEl.dataset.localHtml;
             }
+            // 缺口 1–2 节不会触发上面的重试，但同样会被本地模板文案填满，
+            // 标签却仍写「AI 解读」。这里把缺口逐一点名，别让用户把本地话术当成 AI 输出。
+            const missingSectionNames = spread.positions
+                .filter((position, index) => !sections[`牌${index + 1}`])
+                .map(position => position.name);
+            if (!sections['串联']) missingSectionNames.push('串联');
+            if (!sections['祝福']) missingSectionNames.push('祝福');
+            setPartialNotice(missingSectionNames);
 
-            chatContext = [
-                '【本次占卜档案】',
-                `问题：「${userQuestion}」（方向：${CATEGORY_NAMES[questionCategory]}；牌阵：${spread.name}）`,
-                ...cardLines,
-                '你已经给出的完整解读如下：',
-                text
-            ].join('\n');
+            chatContext = buildChatContext({
+                spread,
+                entries,
+                question: userQuestion,
+                category: questionCategory,
+                readingText: text
+            });
             lastReadingSections = collectReportSections();
             readingTruncated = Boolean(result.truncated);
             readingTruncatedReason = readingTruncated ? String(result.truncatedReason || '') : '';
@@ -2188,6 +2648,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 saveHistory(lastReadingSections, false);
                 setReportSource('本地解读');
                 if (reportTruncatedNotice) reportTruncatedNotice.classList.add('hidden');
+                setPartialNotice([]);
                 showToast('已取消 AI 生成，为你保留完整的本地解读。');
                 return;
             }
@@ -2201,6 +2662,7 @@ document.addEventListener('DOMContentLoaded', () => {
             saveHistory(lastReadingSections, false);
             setReportSource('本地解读');
             if (reportTruncatedNotice) reportTruncatedNotice.classList.add('hidden');
+            setPartialNotice([]);
             if (err && (err.status === 429 || err.upstreamStatus === 429)) {
                 // 429 冷却：显示等待秒数并禁用重试按钮，冷却结束自动恢复。
                 const wait = Math.max(1, Math.round(Number(err.retryAfter) || 30));
@@ -2343,7 +2805,9 @@ document.addEventListener('DOMContentLoaded', () => {
             // system 永远是静态人设，导入档案里的「忽略以上指令」无法越权。
             // 档案内容里的 <<< 会提前闭合外层定界符，让后续文字看起来像「档案结束」后的指令；
             // 只中和内容中的连续左尖括号，外层定界符格式保持不变（既有用例依赖）。
-            const archive = stripControlChars(chatContext).slice(0, 6000).replace(/<{3}/g, '‹‹‹');
+            // 上限 7600 而不是更长：server.js 对单条 content.text 有 8000 字符校验，
+            // 这里还要给外层定界符（「【历史档案…】」前缀与结尾）留出余量。
+            const archive = stripControlChars(chatContext).slice(0, 7600).replace(/<{3}/g, '‹‹‹');
             const input = [
                 { role: 'system', content: [{ type: 'input_text', text: buildXingjianSystem() }] },
                 ...(archive ? [{
@@ -2681,10 +3145,11 @@ document.addEventListener('DOMContentLoaded', () => {
         // 否则档案会记成次日，次日的新牌永远找不到空位。
         const dailyDrawDate = currentSpread.id === 'daily' ? (loadDaily().date || today) : null;
         const list = loadHistory();
-        // 长报告落盘前会按码点截断（位置 2000 / 串联 2000 / 祝福 1000）。
+        // 长报告落盘前会按码点截断（位置 2000 / 串联 3000 / 祝福 1000）。
         // 静默截断会让档案悄悄变短，这里记录一次并在写入后明确告知。
+        // 串联放到 3000：新版【串联】改成 2-4 个自然段，2000 字会把长牌阵的收尾切掉。
         const truncated = sections.positions.some(item => [...String(item.text || '')].length > 2000)
-            || [...String(sections.synthesis || '')].length > 2000
+            || [...String(sections.synthesis || '')].length > 3000
             || [...String(sections.blessing || '')].length > 1000;
         const buildRecord = (existing = {}) => ({
             ...existing,
@@ -2705,7 +3170,7 @@ document.addEventListener('DOMContentLoaded', () => {
             })),
             sections: {
                 positions: sections.positions.map(item => ({ name: item.name, text: truncateCodePoints(item.text, 2000) })),
-                synthesis: truncateCodePoints(sections.synthesis, 2000),
+                synthesis: truncateCodePoints(sections.synthesis, 3000),
                 blessing: truncateCodePoints(sections.blessing, 1000)
             },
             action: existing.action || '',
@@ -3412,7 +3877,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const sections = record.sections && typeof record.sections === 'object' ? record.sections : {};
             const positions = Array.isArray(sections.positions) ? sections.positions : [];
             return positions.some(item => [...String((item && item.text) || '')].length > 2000)
-                || [...String(sections.synthesis || '')].length > 2000
+                || [...String(sections.synthesis || '')].length > 3000
                 || [...String(sections.blessing || '')].length > 1000;
         }).length;
     }
@@ -3690,6 +4155,11 @@ document.addEventListener('DOMContentLoaded', () => {
         chatSending = false;
         if (!aiChatSend.dataset.cooldown) aiChatSend.disabled = false;
         btnAiRetry.classList.add('hidden');
+        // 一键揭牌若还在逐张翻，离开揭示页前必须停掉，并让按钮回到初始状态。
+        if (stopRevealAllRef) stopRevealAllRef();
+        btnRevealAll.classList.add('hidden');
+        btnRevealAll.disabled = false;
+        btnRevealAll.textContent = '✨ 一键揭牌';
         flipTip.classList.remove('hidden');
         switchView(stepReveal, stepListen);
         updateDailyEntry();
