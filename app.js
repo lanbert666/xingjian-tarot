@@ -232,7 +232,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let readingSession = 0; // 使已经过期的 AI 响应无法覆盖新一轮占卜
     let historySaved = false;
     let historyStorageFailed = false;
-    let currentHistoryId = null; // AI 重试成功后据此更新同一条档案，而不是被 historySaved 挡住
+    let currentHistoryId = null; // AI 成功后据此更新同一份档案，而不是被 historySaved 挡住
     let lastReadingSections = null;
     let reusedReadingRecord = null; // 每日一抽回看时复用档案里的解读，避免重复请求 AI
     // 当前这份解读是否因长度上限被截断：随档案落盘，回看/分享时才能恢复标记。
@@ -275,7 +275,6 @@ document.addEventListener('DOMContentLoaded', () => {
     const readingBlocksContainer = document.getElementById('reading-blocks');
     const displayQuestionText = document.getElementById('reveal-question-display');
     const readingReport = document.getElementById('reading-report');
-    const reportSource = document.getElementById('report-source');
     const questionCounter = document.getElementById('question-counter');
     const aiChatCounter = document.getElementById('ai-chat-counter');
     const aiProgress = document.getElementById('ai-progress');
@@ -288,9 +287,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const questionCounterAnnounce = document.getElementById('question-counter-announce');
     const aiChatCounterAnnounce = document.getElementById('ai-chat-counter-announce');
 
-    // 报告顶部与底部各有一处来源标注，必须同步更新。
+    // 来源标注只在报告末尾出现一次（顶栏那个徽标已移除，只留返回首页）。
     function setReportSource(label) {
-        if (reportSource) reportSource.textContent = label;
         if (reportSourceFooterText) reportSourceFooterText.textContent = label;
     }
 
@@ -305,7 +303,7 @@ document.addEventListener('DOMContentLoaded', () => {
             reportPartialNotice.textContent = '';
             return;
         }
-        reportPartialNotice.textContent = `本次解读有 ${names.length} 段（${names.join('、')}）未能取回，已用本地解读补全；可点「重试 AI 解读」再试一次。`;
+        reportPartialNotice.textContent = `本次解读有 ${names.length} 段（${names.join('、')}）未能取回，已用本地解读补全。`;
         reportPartialNotice.classList.remove('hidden');
     }
 
@@ -1090,7 +1088,6 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
         aiChatBlock.classList.add('hidden');
-        btnAiRetry.classList.add('hidden');
         flipTip.classList.remove('hidden');
         aiChatMessages.innerHTML = '';
         chatContext = null;
@@ -1401,7 +1398,7 @@ document.addEventListener('DOMContentLoaded', () => {
         setPartialNotice([]);
         readingTruncated = false;
         readingTruncatedReason = '';
-        if (reportSource) setReportSource('本地解读');
+        setReportSource('本地解读');
         drawStatus.textContent = '解读报告已生成，可查看逐位解读、解读依据、行动与复盘。';
         // 报告已经出来：一键揭牌无论是否还在跑都没有意义了，一并收尾，
         // 免得它在报告已展开时继续翻牌或把按钮留成禁用态。
@@ -1460,13 +1457,10 @@ document.addEventListener('DOMContentLoaded', () => {
             readingTruncatedReason = readingTruncated ? String(reusedReadingRecord.truncatedReason || '') : '';
             if (reportTruncatedNotice) reportTruncatedNotice.classList.toggle('hidden', !readingTruncated);
             refreshShareImageAfterReadingChange();
-            if (reportSource) {
-                setReportSource(readingTruncated
-                    ? 'AI 解读（已截断）'
-                    : (reusedReadingRecord.ai ? 'AI 解读' : '本地解读'));
-            }
+            setReportSource(readingTruncated
+                ? 'AI 解读（已截断）'
+                : (reusedReadingRecord.ai ? 'AI 解读' : '本地解读'));
             if (AI.available) showAiChatBlock();
-            btnAiRetry.classList.add('hidden');
             // 复用档案不会发起新的 AI 请求，这里兜底清掉上一局可能残留的保存锁。
             clearAiLock();
             return;
@@ -1919,11 +1913,11 @@ document.addEventListener('DOMContentLoaded', () => {
             aiBadge.title = 'AI 星见在线：解读与追问由已配置的模型网关生成。';
         },
 
-        // 调用 Responses API，提取纯文本回复与截断/拒答信号
-        async chat(input, maxTokens = 4096, timeoutMs, reasoning) {
-            // 客户端主动超时：网关卡死时不至于让「星见正在感应」一直转圈。
-            // fetch 在响应头到达时就 resolve，因此超时必须覆盖到响应体读取完成，
-            // 否则上游中途断开时 await r.json() 会永远不返回。
+        // 一次请求共用的骨架：取消、单一 deadline、错误码集中在这里。
+        // 整块 JSON（chat）与流式（chatStream）两条路径共用同一份实现，而不是各写一遍：
+        // 「用户取消」和「网关超时」在两条路径上必须给出同样的 code 与文案，
+        // 复制两份代码迟早在某个分支上走偏，用户就会看到同一场景两种提示。
+        openRequest(maxTokens, timeoutMs) {
             const controller = new AbortController();
             this.activeController = controller;
             this.cancelled = false;
@@ -1953,6 +1947,56 @@ document.addEventListener('DOMContentLoaded', () => {
                 return timeoutError();
             };
             armTimeout();
+            return {
+                signal: controller.signal,
+                // 响应体/响应流开始读取时再对一次表：fetch 在响应头到达时就 resolve，
+                // 超时必须覆盖到正文读完，否则上游中途停住会永远等下去。
+                armTimeout,
+                // fetch、读体、读流三处都可能抛 AbortError，统一翻译成「取消」或「超时」。
+                guard(err) {
+                    if (err && (err.name === 'AbortError' || controller.signal.aborted)) return abortError();
+                    return err;
+                },
+                dispose: () => {
+                    clearTimeout(timer);
+                    if (this.activeController === controller) this.activeController = null;
+                }
+            };
+        },
+
+        // 把整块 JSON 回包归一化成 { text, truncated, truncatedReason, refusal }。
+        // 拒答与空内容在这里就变成带错误码的错误，调用方无需关心结果是从哪条路径拿到的。
+        normalizeReply(json) {
+            const parts = [];
+            for (const item of json.output || []) {
+                if (item.type === 'function_call' || !Array.isArray(item.content)) continue;
+                for (const c of item.content) {
+                    if (c.type === 'output_text') parts.push(c.text);
+                }
+            }
+            const text = parts.join('\n').trim();
+            if (json.refusal) {
+                const err = new Error('模型拒绝了本次请求');
+                err.code = 'refusal';
+                throw err;
+            }
+            if (!text) {
+                const err = new Error('AI 返回了空内容');
+                err.code = 'empty';
+                throw err;
+            }
+            return {
+                text,
+                truncated: Boolean(json.truncated),
+                truncatedReason: json.truncatedReason || '',
+                refusal: false
+            };
+        },
+
+        // 调用 Responses API，提取纯文本回复与截断/拒答信号
+        async chat(input, maxTokens = 4096, timeoutMs, reasoning) {
+            // 客户端主动超时：网关卡死时不至于让「星见正在感应」一直转圈。
+            const req = this.openRequest(maxTokens, timeoutMs);
             try {
                 let r;
                 try {
@@ -1965,11 +2009,10 @@ document.addEventListener('DOMContentLoaded', () => {
                             // 只有长牌阵才带思考档位；短牌阵不带，省时间也省 token。
                             ...(reasoning ? { reasoning: { effort: reasoning } } : {})
                         }),
-                        signal: controller.signal
+                        signal: req.signal
                     });
                 } catch (err) {
-                    if (err.name === 'AbortError' || controller.signal.aborted) throw abortError();
-                    throw err;
+                    throw req.guard(err);
                 }
                 if (!r.ok) {
                     // 服务端会给出具体中文 message 与 upstream_status；读不到就退回通用文案。
@@ -1986,42 +2029,167 @@ document.addEventListener('DOMContentLoaded', () => {
                     throw err;
                 }
                 // 响应体读取同样受同一个超时保护。
-                armTimeout();
+                req.armTimeout();
                 let json;
                 try {
                     json = await r.json();
                 } catch (err) {
-                    if (err.name === 'AbortError' || controller.signal.aborted) throw abortError();
-                    throw err;
+                    throw req.guard(err);
                 }
                 this.markOnline();
-                const parts = [];
-                for (const item of json.output || []) {
-                    if (item.type === 'function_call' || !Array.isArray(item.content)) continue;
-                    for (const c of item.content) {
-                        if (c.type === 'output_text') parts.push(c.text);
-                    }
+                return this.normalizeReply(json);
+            } finally {
+                req.dispose();
+            }
+        },
+
+        // 流式版 chat：服务端边生成边转发，这里边收边把增量交给 onDelta。
+        // 为什么要有它：整块 JSON 必须等模型写完才返回，长牌阵动辄一两分钟没有字节流出，
+        // Cloudflare 的 100 秒无响应会直接掐断连接，用户只会看到「AI 退化成 本地解读」。
+        // 走 SSE 后首帧几百毫秒就到，调用方可以每写完一张牌就先渲染一张。
+        // 返回形状与 chat 完全一致，错误码/取消语义也一致，调用方的分支不用改。
+        async chatStream(input, maxTokens = 4096, options) {
+            const opts = options || {};
+            const onDelta = typeof opts.onDelta === 'function' ? opts.onDelta : null;
+            const reasoning = opts.reasoning;
+            const req = this.openRequest(maxTokens, opts.timeoutMs);
+            try {
+                let r;
+                try {
+                    r = await fetch('/api/chat', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            input,
+                            max_output_tokens: maxTokens,
+                            // 与服务端约定：只多一个 stream 字段，input/预算/思考档位原样不动。
+                            stream: true,
+                            ...(reasoning ? { reasoning: { effort: reasoning } } : {})
+                        }),
+                        signal: req.signal
+                    });
+                } catch (err) {
+                    throw req.guard(err);
                 }
-                const text = parts.join('\n').trim();
-                if (json.refusal) {
+                if (!r.ok) {
+                    // 响应头还没发出就失败时，server.js 走的是普通 JSON 信封（502 + upstream_status），
+                    // 与 chat 的分支一模一样，直接照搬字段语义，上层不必区分两条路径。
+                    let detail = null;
+                    try { detail = await r.json(); } catch { /* 非 JSON 错误体 */ }
+                    const err = new Error((detail && detail.message) || 'AI 网关返回 ' + r.status);
+                    err.status = r.status;
+                    err.upstreamStatus = Number(detail && detail.upstream_status) || 0;
+                    err.serverMessage = (detail && detail.message) || '';
+                    const retryAfter = Number(r.headers.get('Retry-After'));
+                    if (retryAfter > 0) err.retryAfter = retryAfter;
+                    if (err.upstreamStatus === 401 || err.upstreamStatus === 403) this.markAuthFailed();
+                    throw err;
+                }
+                req.armTimeout();
+                const contentType = String(r.headers.get('Content-Type') || '');
+                // 没拿到事件流（中间层改回整块 JSON、或浏览器不给 body 流）时退回旧解析：
+                // 宁可少一点实时感，也不能因为读不到 data: 帧就整份解读失败。
+                if (!/text\/event-stream/i.test(contentType) || !r.body || typeof r.body.getReader !== 'function') {
+                    let json;
+                    try {
+                        json = await r.json();
+                    } catch (err) {
+                        throw req.guard(err);
+                    }
+                    this.markOnline();
+                    return this.normalizeReply(json);
+                }
+
+                const reader = r.body.getReader();
+                const decoder = typeof TextDecoder === 'function' ? new TextDecoder('utf-8') : null;
+                let buffer = '';
+                let text = '';
+                let finished = false;   // 收到 done 帧才算正常收尾
+                let truncated = false;
+                let truncatedReason = '';
+                let sawRefusal = false;
+                // 一帧一个 JSON：{text} 增量、{done} 收尾、{error} 响应头已发出后的失败。
+                // 帧本身仍可能被 TCP 切成两半，所以按空行边界在 buffer 里自己拼回整帧。
+                const handleFrame = rawFrame => {
+                    const payload = rawFrame
+                        .split(/\r?\n/)
+                        .filter(line => line.startsWith('data:'))
+                        .map(line => line.slice(5).replace(/^ /, ''))
+                        .join('\n');
+                    if (!payload) return;   // 注释帧/心跳，忽略
+                    let frame;
+                    try { frame = JSON.parse(payload); } catch { return; }   // 坏帧跳过，不炸整条流
+                    if (!frame || typeof frame !== 'object') return;
+                    if (frame.error) {
+                        // 响应头已经发出（200）之后上游才失败，server.js 只能用一帧错误告知。
+                        // 这里抛出与整块 JSON 同形状的错误：状态码按「网关暂时不可用」填，
+                        // 已知的 empty/refusal 直接沿用已有错误码，其余走通用兜底，不新增分支。
+                        const err = new Error(frame.message || frame.error || 'AI 流式响应中断');
+                        err.status = 502;
+                        err.upstreamStatus = Number(frame.upstream_status) || 0;
+                        if (frame.code === 'empty' || frame.code === 'refusal') err.code = frame.code;
+                        throw err;
+                    }
+                    if (typeof frame.text === 'string' && frame.text) {
+                        text += frame.text;
+                        if (onDelta) onDelta(frame.text, text);
+                        return;
+                    }
+                    if (frame.done) {
+                        finished = true;
+                        truncated = Boolean(frame.truncated);
+                        truncatedReason = truncated ? String(frame.truncatedReason || '') : '';
+                        sawRefusal = Boolean(frame.refusal);
+                    }
+                };
+                try {
+                    while (!finished) {
+                        const chunk = await reader.read();
+                        const done = chunk.done;
+                        if (chunk.value && chunk.value.length) {
+                            buffer += decoder
+                                ? decoder.decode(chunk.value, { stream: !done })
+                                : String.fromCharCode.apply(null, chunk.value);
+                        } else if (decoder && done) {
+                            buffer += decoder.decode();
+                        }
+                        let sep;
+                        while ((sep = /\r?\n\r?\n/.exec(buffer)) !== null) {
+                            handleFrame(buffer.slice(0, sep.index));
+                            buffer = buffer.slice(sep.index + sep[0].length);
+                        }
+                        if (done) break;
+                    }
+                } catch (err) {
+                    throw req.guard(err);
+                } finally {
+                    // cancel() 返回 Promise：被 abort 打断时它会以 AbortError 拒绝。
+                    // 不接住这个拒绝就会变成页面级 unhandledrejection（超时/取消本来就走
+                    // 正常错误分支，不该再额外冒一个未捕获异常出来）。
+                    try {
+                        const closing = reader.cancel();
+                        if (closing && typeof closing.catch === 'function') closing.catch(() => {});
+                    } catch { /* 流已结束 */ }
+                }
+                this.markOnline();
+                if (!finished) {
+                    // 没有 done 帧就断流：网关/代理提前关连接。半截解读不能当完整结果存档。
+                    throw new Error('AI 流式响应中断，请稍后重试');
+                }
+                if (sawRefusal) {
                     const err = new Error('模型拒绝了本次请求');
                     err.code = 'refusal';
                     throw err;
                 }
-                if (!text) {
+                const finalText = text.trim();
+                if (!finalText) {
                     const err = new Error('AI 返回了空内容');
                     err.code = 'empty';
                     throw err;
                 }
-                return {
-                    text,
-                    truncated: Boolean(json.truncated),
-                    truncatedReason: json.truncatedReason || '',
-                    refusal: false
-                };
+                return { text: finalText, truncated, truncatedReason, refusal: false };
             } finally {
-                clearTimeout(timer);
-                if (this.activeController === controller) this.activeController = null;
+                req.dispose();
             }
         }
     };
@@ -2504,11 +2672,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const spread = currentSpread;
         const entries = [...selectedCards];
         const blocks = getReadingTextElements();
-        blocks.forEach(el => {
-            el.dataset.localHtml = el.innerHTML;
-            el.classList.add('ai-generating');
-            el.textContent = '✦ 星见正在感应星轨，为你编织专属的命运解读…';
-        });
+        // localHtml 必须在任何 AI 文本落盘之前抓取：它是本地解读的唯一副本，
+        // 流式中途会把半截文本写进同一批元素，若那时才抓就等于把 AI 文本当成回退内容。
+        // 单独一趟先存，后面（含重试回填占位符）都不再覆盖它。
+        blocks.forEach(el => { el.dataset.localHtml = el.innerHTML; });
+        const paintPlaceholders = () => {
+            blocks.forEach(el => {
+                el.classList.add('ai-generating');
+                el.textContent = '✦ 星见正在感应星轨，为你编织专属的命运解读…';
+            });
+        };
+        paintPlaceholders();
         // 生成中保存长图会把占位符刻进图片：按钮同步置灰，完成后再恢复。
         btnSaveReport.dataset.aiLock = '1';
         btnSaveReport.disabled = true;
@@ -2528,11 +2702,109 @@ document.addEventListener('DOMContentLoaded', () => {
         const prompt = built.prompt;
         const systemPrompt = buildXingjianSystem();
         const expectedSections = spread.positions.length + 2;
+        // —— 逐节渲染 ——
+        // 流式文本是一段段长出来的：每来一批增量就对「累积全文」重跑 parseAiReading，
+        // 已经出现标记的节立刻写进自己的元素并摘掉 .ai-generating，还没到的节继续挂着占位符。
+        // 于是用户看到的是「牌1 已出、牌2 还在感应」的中间态，而不是盯着一个转圈等到最后。
+        // 同一节的内容会随流继续增长（末节在下一个标记出现前一直算「未写完」），
+        // 直到下一节标记出现，上一节才落定 —— 这也是最终收尾还要再整体重渲染一次的原因。
+        const sectionElements = new Map();
+        spread.positions.forEach((position, index) => {
+            sectionElements.set(`牌${index + 1}`, document.getElementById(`reading-${position.id}-text`));
+        });
+        sectionElements.set('串联', document.getElementById('reading-synthesis-text'));
+        sectionElements.set('祝福', document.getElementById('reading-blessing-text'));
+
+        const RENDER_THROTTLE_MS = 120;
+        const paintedContent = new Map();   // 节名 → 已写入的纯文本，用来跳过没变化的重写
+        let renderEnabled = false;
+        let renderTimer = null;
+        let pendingText = '';
+        let paintedCount = 0;
+        let lastPaintAt = 0;
+
+        // 停掉这一轮的增量渲染。必须在回退本地解读之前停：
+        // 否则一个还没到点的节流定时器会在 catch 恢复完本地文案之后再把 AI 文本写回去。
+        const stopRender = () => {
+            renderEnabled = false;
+            if (renderTimer !== null) {
+                clearTimeout(renderTimer);
+                renderTimer = null;
+            }
+        };
+
+        const paintSections = sections => {
+            if (!renderEnabled || session !== readingSession) return;
+            const names = Object.keys(sections);
+            names.forEach((name, index) => {
+                const el = sectionElements.get(name);
+                let content = sections[name];
+                // 标记是逐字到达的：正文末尾可能正卡在「【牌2」这种没闭合的半个标记上，
+                // 这时上一节的尾巴会把它吞进去。末节临时抹掉这个未闭合前缀，
+                // 免得用户看见【牌2】还没写完就被当成上一张牌的内容闪一下。
+                // 收尾那一遍用的是完整文本，不会再走这里。
+                if (index === names.length - 1) content = content.replace(/[ \t]*【[^】\n]{0,8}$/, '').trimEnd();
+                // 标记刚出现、正文还没到时不算「写完」：此时写空串会让这一节闪一下空白。
+                if (!el || !content) return;
+                // 内容没变就不重写：innerHTML 会重建子树，反复写会让正文不断重排。
+                if (paintedContent.get(name) === content) return;
+                paintedContent.set(name, content);
+                el.innerHTML = formatAiText(content);
+                el.classList.remove('ai-generating');
+            });
+            paintedCount = names.length;
+            lastPaintAt = performance.now();
+        };
+
+        // 每次尝试（含节数不足后的重试）都从占位符重新起跑：
+        // 重试时上一轮已经渲染的节必须先清掉，不然两轮文本会叠在同一张牌上。
+        const beginRender = () => {
+            stopRender();
+            paintPlaceholders();
+            paintedContent.clear();
+            pendingText = '';
+            paintedCount = 0;
+            lastPaintAt = 0;
+            renderEnabled = true;
+        };
+
         const callModel = async () => {
-            const result = await AI.chat([
-                { role: 'system', content: [{ type: 'input_text', text: systemPrompt }] },
-                { role: 'user', content: [{ type: 'input_text', text: prompt }] }
-            ], spread.id === 'celtic' ? 7500 : 4096, undefined, spread.id === 'celtic' ? 'high' : '');
+            beginRender();
+            let result;
+            try {
+                result = await AI.chatStream([
+                    { role: 'system', content: [{ type: 'input_text', text: systemPrompt }] },
+                    { role: 'user', content: [{ type: 'input_text', text: prompt }] }
+                ], spread.id === 'celtic' ? 7500 : 4096, {
+                    reasoning: spread.id === 'celtic' ? 'high' : '',
+                    onDelta: (_delta, accumulated) => {
+                        if (!renderEnabled || session !== readingSession) return;
+                        pendingText = accumulated;
+                        const sections = parseAiReading(accumulated);
+                        const sectionCount = Object.keys(sections).length;
+                        // 出现新的分节标记就立刻刷：这是用户最想看到的那一下（下一张牌开始写了）。
+                        // 其余增量按 120ms 节流 —— 一节正文在增长时没必要每个 delta 都重排一次 DOM。
+                        if (sectionCount > paintedCount
+                            || performance.now() - lastPaintAt >= RENDER_THROTTLE_MS) {
+                            if (renderTimer !== null) {
+                                clearTimeout(renderTimer);
+                                renderTimer = null;
+                            }
+                            paintSections(sections);
+                            return;
+                        }
+                        if (renderTimer === null) {
+                            renderTimer = setTimeout(() => {
+                                renderTimer = null;
+                                if (!renderEnabled || session !== readingSession) return;
+                                paintSections(parseAiReading(pendingText));
+                            }, RENDER_THROTTLE_MS);
+                        }
+                    }
+                });
+            } finally {
+                stopRender();
+            }
             return { result, text: result.text, sections: parseAiReading(result.text) };
         };
 
@@ -2635,7 +2907,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 setReportSource('AI 解读');
             }
             showAiChatBlock();
-            btnAiRetry.classList.add('hidden');
         } catch (err) {
             if (err && err.code === 'cancelled') {
                 // 用户主动取消：保留本地解读，不提示失败、不显示重试。
@@ -2664,16 +2935,15 @@ document.addEventListener('DOMContentLoaded', () => {
             if (reportTruncatedNotice) reportTruncatedNotice.classList.add('hidden');
             setPartialNotice([]);
             if (err && (err.status === 429 || err.upstreamStatus === 429)) {
-                // 429 冷却：显示等待秒数并禁用重试按钮，冷却结束自动恢复。
+                // 重试入口已移除，429 只提示等待秒数，不再渲染冷却倒计时按钮。
                 const wait = Math.max(1, Math.round(Number(err.retryAfter) || 30));
-                startCooldown(wait, [btnAiRetry]);
                 showToast(`请求过于频繁，请 ${wait} 秒后再试；已为你保留完整的本地解读。`);
             } else if (err && err.code === 'refusal') {
                 showToast('模型拒绝了本次请求，已为你保留完整的本地解读。');
             } else if (err && err.code === 'unformatted') {
                 showToast('模型未按分段格式返回，已改用本地解读。');
             } else if (err && err.code === 'truncated-short') {
-                showToast('本次解读因长度上限被截断，已为你保留完整的本地解读，可点重试生成完整版。');
+                showToast('本次解读因长度上限被截断，已为你保留完整的本地解读。');
             } else if (err && err.code === 'empty') {
                 showToast('AI 返回了空内容，已为你保留完整的本地解读。');
             } else if (err && err.code === 'timeout') {
@@ -2684,8 +2954,6 @@ document.addEventListener('DOMContentLoaded', () => {
             } else {
                 showToast('AI 暂时未能回应，已为你保留完整的本地解读。');
             }
-            // AI 在线时给出重试入口，网关偶发抖动不必重新占卜
-            if (AI.available) btnAiRetry.classList.remove('hidden');
         } finally {
             // 旧局的请求可能在新局开始后才 settle；此时进度条/保存锁已归新局所有，
             // 不能被旧请求的 finally 清掉。
@@ -4154,7 +4422,6 @@ document.addEventListener('DOMContentLoaded', () => {
         chatHistory = [];
         chatSending = false;
         if (!aiChatSend.dataset.cooldown) aiChatSend.disabled = false;
-        btnAiRetry.classList.add('hidden');
         // 一键揭牌若还在逐张翻，离开揭示页前必须停掉，并让按钮回到初始状态。
         if (stopRevealAllRef) stopRevealAllRef();
         btnRevealAll.classList.add('hidden');
@@ -4169,7 +4436,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const sharePanel = document.getElementById('share-panel');
     const sharePreview = document.getElementById('share-preview');
-    const btnAiRetry = document.getElementById('btn-ai-retry');
     const shareCaption = document.getElementById('share-caption');
     const sharePrivacyInputs = document.querySelectorAll('input[name="share-privacy"]');
     const btnShareNative = document.getElementById('btn-share-native');
@@ -4250,13 +4516,6 @@ document.addEventListener('DOMContentLoaded', () => {
     function shareIncludesQuestion() {
         return document.querySelector('input[name="share-privacy"]:checked').value === 'full';
     }
-
-    btnAiRetry.addEventListener('click', async () => {
-        btnAiRetry.classList.add('hidden');
-        await enhanceReadingWithAI(readingSession);
-        // 重试成功后报告已更新，把焦点交回报告，避免键盘用户掉到 BODY。
-        if (!readingReport.classList.contains('hidden')) readingReport.focus({ preventScroll: true });
-    });
 
     function showToast(message) {
         const toast = document.getElementById('toast');

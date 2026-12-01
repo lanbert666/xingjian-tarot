@@ -82,6 +82,28 @@ function mockAiText(long = false) {
     return sections.join('\n');
 }
 
+// 流式分块的默认节奏：每块间隔 40ms，足够让用例在「还有牌没到」的中间态取样，
+// 又不会把整条 AI 用例拖长（默认 mockAiText 约 24 行 → 约 1 秒收完）。
+const DEFAULT_STREAM_CHUNK_DELAY_MS = 40;
+
+// 把待返回文本切成 SSE 增量块。
+// size 为 0/缺省时按行切：mockAiText 的每节牌都以换行分隔，
+// 逐行下发才能看到「一张牌一张牌出现」，而不是整段一次性 flush。
+function splitStreamChunks(text, size) {
+    const limit = Math.floor(Number(size));
+    if (Number.isFinite(limit) && limit > 0) {
+        const chunks = [];
+        for (let index = 0; index < text.length; index += limit) {
+            chunks.push(text.slice(index, index + limit));
+        }
+        return chunks;
+    }
+    return text
+        .split('\n')
+        .map((line, index, lines) => (index === lines.length - 1 ? line : `${line}\n`))
+        .filter(chunk => chunk.length > 0);
+}
+
 function upstreamErrorMessage(status) {
     if (status === 401 || status === 403) return 'API Key 无效或没有权限';
     if (status === 404) return '接口地址不对，请检查 TAROT_API_BASE';
@@ -105,8 +127,57 @@ async function startMockServer() {
         aiText: null,
         truncated: false,
         truncatedReason: null,
-        refusal: false
+        refusal: false,
+        // 流式回包（请求体 stream:true）专用：块间间隔与切块粒度。
+        streamCalls: 0,
+        streamChunkDelayMs: DEFAULT_STREAM_CHUNK_DELAY_MS,
+        streamChunkSize: 0
     };
+
+    // 只有请求体显式 stream:true 才按事件流回包，与 server.js 的 handleChat 判定一致。
+    function isStreamRequest(body) {
+        return Boolean(body) && typeof body === 'object' && body.stream === true;
+    }
+
+    // 流式应答：先发事件流响应头，再把文本切块逐帧下发，最后补一帧 done 收尾。
+    // 帧格式与 server.js 的 streamChat 完全一致，前端解析器不需要为 mock 单独分叉。
+    function streamChat(res, text) {
+        state.streamCalls++;
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no'
+        });
+        const writeFrame = value => {
+            if (res.writableEnded || res.destroyed) return false;
+            res.write(`data: ${JSON.stringify(value)}\n\n`);
+            return true;
+        };
+        const chunks = splitStreamChunks(text, state.streamChunkSize);
+        const delayMs = Math.max(0, Number(state.streamChunkDelayMs) || 0);
+        let index = 0;
+        // 首块立刻下发（真实网关也是先到一点再慢下来），之后的块按 streamChunkDelayMs 间隔到来；
+        // 用例正是靠这段间隔才观察得到「一张牌一张牌出现」的中间态。
+        const pump = () => {
+            if (res.destroyed || res.writableEnded) return;
+            if (index >= chunks.length) {
+                writeFrame({
+                    done: true,
+                    truncated: Boolean(state.truncated),
+                    truncatedReason: state.truncated ? (state.truncatedReason || 'length') : '',
+                    ...(state.refusal ? { refusal: true } : {})
+                });
+                res.end();
+                return;
+            }
+            const chunk = chunks[index++];
+            if (!writeFrame({ text: chunk })) return;
+            if (delayMs > 0) setTimeout(pump, delayMs);
+            else setImmediate(pump);
+        };
+        pump();
+    }
 
     const server = http.createServer(async (req, res) => {
         const url = new URL(req.url || '/', 'http://127.0.0.1');
@@ -139,8 +210,14 @@ async function startMockServer() {
                 }, headers);
             }
             if (state.delayMs > 0) await new Promise(resolve => setTimeout(resolve, state.delayMs));
+            const text = state.aiText || mockAiText(state.longAi);
+            // 与真实 server 的 streamChat 对齐：只有显式 stream:true 才走流式；
+            // 其余请求沿用整块 JSON 的旧路径，行为一字不改。
+            if (isStreamRequest(state.lastChatBody)) {
+                return streamChat(res, text);
+            }
             const payload = {
-                output: [{ type: 'message', content: [{ type: 'output_text', text: state.aiText || mockAiText(state.longAi) }] }]
+                output: [{ type: 'message', content: [{ type: 'output_text', text }] }]
             };
             // 与真实 server 的 normalizeUpstream 对齐：截断/拒答字段放在顶层。
             if (state.truncated) {
@@ -162,6 +239,9 @@ async function startMockServer() {
             state.truncated = false;
             state.truncatedReason = null;
             state.refusal = false;
+            state.streamCalls = 0;
+            state.streamChunkDelayMs = DEFAULT_STREAM_CHUNK_DELAY_MS;
+            state.streamChunkSize = 0;
             return sendJson(res, 200, { ok: true });
         }
 
@@ -171,6 +251,7 @@ async function startMockServer() {
                 failNext: state.failNext,
                 longAi: state.longAi,
                 chatCalls: state.chatCalls,
+                streamCalls: state.streamCalls,
                 configCalls: state.configCalls,
                 lastChatBody: state.lastChatBody
             });
@@ -229,6 +310,13 @@ async function startMockServer() {
             state.truncated = Boolean(options.truncated);
             state.truncatedReason = typeof options.truncatedReason === 'string' ? options.truncatedReason : null;
             state.refusal = Boolean(options.refusal);
+            state.streamCalls = 0;
+            // 流式节奏：不传就用默认 40ms；显式传 0 表示「不限速，尽快冲完」。
+            state.streamChunkDelayMs = options.streamChunkDelayMs === undefined
+                ? DEFAULT_STREAM_CHUNK_DELAY_MS
+                : Math.max(0, Number(options.streamChunkDelayMs) || 0);
+            // 0 表示按行切（默认）；正数表示按固定字符数切。
+            state.streamChunkSize = Math.max(0, Math.floor(Number(options.streamChunkSize)) || 0);
         },
         async close() {
             await new Promise(resolve => server.close(resolve));

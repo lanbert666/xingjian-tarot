@@ -56,7 +56,11 @@ async function newPage(t, options = {}) {
         aiText: options.aiText,
         truncated: Boolean(options.truncated),
         truncatedReason: options.truncatedReason,
-        refusal: Boolean(options.refusal)
+        refusal: Boolean(options.refusal),
+        // 流式回包节奏：默认 40ms/块（按行切）。用例要抓「逐张出现」的中间态时
+        // 传大一点把这个窗口拉长；传 0 表示不限速，尽快冲完。
+        streamChunkDelayMs: options.streamChunkDelayMs,
+        streamChunkSize: options.streamChunkSize
     });
     const page = await createPage(browser, {
         url: mock.baseUrl + '/',
@@ -79,6 +83,108 @@ function assertClean(page, allowedConsoleErrors = []) {
         !allowedConsoleErrors.some(pattern => pattern.test(text))
     );
     assert.deepEqual(unexpected, [], `页面出现控制台错误：${unexpected.join('\n')}`);
+}
+
+// 等 AI 解读真正收尾。
+// 改造后解读是按行分块投递的（mock 默认 40ms/块，整段约 1s），
+// autoDrawAndReveal 只等报告出现，那一刻各节还挂着「✦ 星见正在感应星轨…」占位符。
+// 想在收尾之后读正文 / 点分享的用例，必须先等这一步，否则读到的是占位文案。
+async function waitForAiSettled(page, timeout = 30000) {
+    await page.waitFor(`(() => {
+        const placeholders = document.querySelectorAll('#reading-blocks .ai-generating');
+        const progress = document.getElementById('ai-progress');
+        return placeholders.length === 0 && (!progress || progress.classList.contains('hidden'));
+    })()`, timeout);
+}
+
+// 数本页发出的 /api/chat 请求条数。
+// mock.state 里的计数是整套用例共享的：别的用例被客户端超时/取消后，
+// 服务端还停在 delayMs 里的那条悬空请求可能在本用例跑到一半时醒来，
+// 把 streamCalls 再 +1。所以「只发了一次请求」这类精确断言一律以
+// 页面侧的网络记录为准，全局计数器只用来确认「确实走了流式分支」。
+function countChatRequests(page) {
+    return page.requests.filter(item => item.url.endsWith('/api/chat')).length;
+}
+
+// 各牌阵的 position id 顺序（与 features.js 的 SPREADS 一致），牌N 与第 N 个 id 对应。
+const SINGLE_POSITION_IDS = ['insight'];
+const DECISION_POSITION_IDS = ['current', 'optionA', 'optionB'];
+const TRINITY_POSITION_IDS = ['past', 'present', 'future'];
+const CELTIC_POSITION_IDS = [
+    'heart', 'crossing', 'foundation', 'recentPast', 'possibility',
+    'nearFuture', 'self', 'environment', 'hopesFears', 'outcome'
+];
+
+// 读一帧报告区快照：每个牌位节的文本 + 是否还挂着占位符，外加串联/祝福与来源。
+// 流的中间态和收尾态都用它读，免得两处写法漂移。
+async function readAiSections(page, positionIds) {
+    return page.eval(`(() => {
+        const read = el => el
+            ? { pending: el.classList.contains('ai-generating'), text: el.textContent }
+            : { pending: false, text: '' };
+        return {
+            positions: ${JSON.stringify(positionIds)}.map(id => ({
+                id,
+                ...read(document.getElementById('reading-' + id + '-text'))
+            })),
+            synthesis: read(document.getElementById('reading-synthesis-text')),
+            blessing: read(document.getElementById('reading-blessing-text')),
+            pendingTotal: document.querySelectorAll('#reading-blocks .ai-generating').length,
+            blocks: document.querySelectorAll('#reading-blocks .reading-block').length,
+            links: document.querySelectorAll('#report-position-links button').length,
+            source: document.getElementById('report-source-footer-text').textContent
+        };
+    })()`);
+}
+
+// 抓一帧「流式渲染进行中」的快照：前面的牌位已经写进 AI 正文，后面的牌位还挂着占位符。
+// 这是流式改造最核心的可见效果，必须在请求结束之前采样，所以用轮询而不是等某个终态。
+// 判「已就绪」必须认 mock 正文（E2E-MOCK-），否则可能把还没被替换的本地解读当成 AI 写完了。
+// 抓不到就返回 null，由调用方断言失败，不在这里吞掉信息。
+async function waitForPartialAiRender(page, positionIds, timeout = 20000) {
+    const deadline = Date.now() + timeout;
+    while (Date.now() < deadline) {
+        const snapshot = await readAiSections(page, positionIds);
+        const filled = snapshot.positions.filter(item => !item.pending && /E2E-MOCK-/.test(item.text));
+        const waiting = snapshot.positions.filter(item => item.pending);
+        if (filled.length > 0 && (waiting.length > 0 || snapshot.synthesis.pending)) {
+            return {
+                ...snapshot,
+                filledIds: filled.map(item => item.id),
+                pendingIds: waiting.map(item => item.id)
+            };
+        }
+        await new Promise(resolve => setTimeout(resolve, 40));
+    }
+    return null;
+}
+
+// 跑一遍「AI 解读逐张出现」的完整链路：抽牌 → 揭牌 → 在流还没收尾时抓一帧中间态 → 等收尾读全文。
+// 凯尔特十字 / 圣三角 / 二择一三个牌阵共用，免得三处各抄一份等待逻辑而慢慢漂移。
+async function runProgressiveReading(page, { question, spread, expectedCards, positionIds }) {
+    await startDraw(page, { question, spread });
+    await autoDrawAndReveal(page, expectedCards);
+    const partial = await waitForPartialAiRender(page, positionIds);
+    await waitForAiSettled(page);
+    const settled = await readAiSections(page, positionIds);
+    return { partial, settled };
+}
+
+// 收尾后的统一验收：结构完整（牌位 + 串联 + 祝福），且每一节都换成了 mock 的 AI 正文。
+// 只断言「含 E2E-MOCK-AI-N」而不比对整段文本，正文措辞调整时不会误伤这些用例。
+function assertAiSectionsSettled(settled, { expectedCards, positionIds }) {
+    assert.equal(settled.blocks, expectedCards + 2, `收尾后应有 ${expectedCards + 2} 个解读块`);
+    assert.equal(settled.links, expectedCards, `导航应列出 ${expectedCards} 个牌位`);
+    assert.equal(settled.pendingTotal, 0, '收尾后不应残留任何占位符');
+    assert.equal(settled.source, 'AI 解读', '收尾后来源应标为 AI 解读');
+    positionIds.forEach((id, index) => {
+        const item = settled.positions.find(entry => entry.id === id);
+        assert.ok(item, `缺少牌位 ${id} 的正文节点`);
+        assert.equal(item.pending, false, `${id} 收尾后不应还是占位符文案`);
+        assert.match(item.text, new RegExp(`E2E-MOCK-AI-${index + 1}`), `牌${index + 1} 的 AI 正文应落到 ${id}`);
+    });
+    assert.match(settled.synthesis.text, /E2E-MOCK-SYNTHESIS/, '串联应换成 AI 正文');
+    assert.match(settled.blessing.text, /E2E-MOCK-BLESSING/, '祝福应换成 AI 正文');
 }
 
 async function assertNoHorizontalOverflow(page, selectors, label = '') {
@@ -276,6 +382,99 @@ test('抽牌页：落牌后槽位标签不被实体牌盖住', { timeout: 40000 
         `槽位标签层级(${state.labelZ})应高于实体牌(${state.flyingZ})`
     );
     assert.equal(state.hitIsLabel, true, `标签下沿应命中标签本身，实际命中 ${state.hitTag}`);
+    assertClean(page);
+});
+
+test('揭示页顶栏：只保留「返回首页」，不再显示来源徽标', { timeout: 40000 }, async t => {
+    // 用户要求：顶栏的「本地解读」徽标去掉，只留下返回首页。
+    // 来源信息统一收敛到报告末尾的 #report-source-footer。
+    const page = await newPage(t);
+    await finishSingleReading(page, 'E2E 顶栏只留返回首页');
+    const state = await page.eval(`(() => {
+        const topbar = document.querySelector('.reveal-topbar');
+        // 顶栏现在只该有「返回首页」一个控件：来源徽标和 AI 重试按钮都已彻底移除。
+        const visible = [...topbar.querySelectorAll('*')]
+            .filter(el => el.children.length === 0 && el.getClientRects().length > 0)
+            .map(el => el.textContent.trim())
+            .filter(Boolean);
+        return {
+            legacyBadge: !!document.getElementById('report-source'),
+            retryButton: !!document.getElementById('btn-ai-retry'),
+            badgeLike: visible.filter(t => /^(本地解读|AI 解读)(（已截断）)?$/.test(t)),
+            visibleLabels: visible,
+            footerExists: !!document.getElementById('report-source-footer-text')
+        };
+    })()`);
+    assert.equal(state.legacyBadge, false, '顶栏的来源徽标 #report-source 应已移除');
+    assert.equal(state.retryButton, false, 'AI 重试按钮 #btn-ai-retry 应已从页面彻底移除');
+    assert.deepEqual(state.badgeLike, [], `顶栏不应再出现纯来源徽标：${JSON.stringify(state.badgeLike)}`);
+    assert.equal(state.visibleLabels.length >= 1, true, `顶栏应至少保留返回按钮，实际：${JSON.stringify(state.visibleLabels)}`);
+    assert.equal(state.visibleLabels[0].includes('返回首页'), true, `顶栏首个可见控件应是返回首页，实际：${JSON.stringify(state.visibleLabels)}`);
+    assert.equal(state.visibleLabels.length, 1, `顶栏只应保留返回首页一个控件，实际：${JSON.stringify(state.visibleLabels)}`);
+    assert.equal(state.footerExists, true, '报告末尾的来源标注应保留');
+    assertClean(page);
+});
+
+test('揭示页：滚动长报告时标题行不吸顶遮挡正文', { timeout: 60000 }, async t => {
+    // 「星见启示录」原本是 position:sticky + z-index:15，和上面吸顶的 .reveal-topbar
+    // 一起钉在视口顶部，往下滑动时正文块被这条横条压住。
+    // 顺带覆盖目录锚点跳转：scroll-margin-top 要给吸顶栏留出高度。
+    const page = await newPage(t, { longAi: false });
+    await startDraw(page, { question: 'E2E 报告标题不吸顶', spread: 'celtic' });
+    await page.click('#btn-auto-draw');
+    await page.waitFor(`document.querySelectorAll('#slots-container .slot-card.filled').length === 10`, 30000);
+    await page.waitFor(`!document.getElementById('btn-go-reveal').classList.contains('hidden')`, 20000);
+    await page.click('#btn-go-reveal');
+    await page.waitFor(`document.querySelectorAll('#reveal-cards-display .tarot-card-3d').length === 10`, 20000);
+    await page.click('#btn-reveal-all');
+    await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 40000);
+
+    // 1) 滚到报告中段：标题行必须离开视口顶部，正文块不被它覆盖。
+    const state = await page.eval(`(() => {
+        const header = document.querySelector('.report-header');
+        const hr = header.getBoundingClientRect();
+        const target = [...document.querySelectorAll('#reading-blocks .reading-block')][2]
+            .getBoundingClientRect().top + scrollY - hr.height - 80;
+        window.scrollTo(0, target);
+        const after = header.getBoundingClientRect();
+        const topbarBottom = document.querySelector('.reveal-topbar').getBoundingClientRect().bottom;
+        const blocks = [...document.querySelectorAll('#reading-blocks .reading-block')]
+            .map(b => b.getBoundingClientRect());
+        const covered = blocks.filter(b => b.top < after.bottom && b.bottom > after.top).length;
+        return {
+            position: getComputedStyle(header).position,
+            zIndex: getComputedStyle(header).zIndex,
+            scrollY: Math.round(scrollY),
+            headerTop: Math.round(after.top),
+            headerBottom: Math.round(after.bottom),
+            topbarBottom: Math.round(topbarBottom),
+            covered
+        };
+    })()`);
+    assert.equal(state.position, 'static', '标题行不应再是 sticky，否则会常驻遮挡正文');
+    assert.ok(state.scrollY > 0, '应已滚动离开报告顶部');
+    assert.equal(state.covered, 0, `滚动后不应有正文块压在标题行下：${JSON.stringify(state)}`);
+
+    // 2) 目录锚点跳转：目标块标题要停在吸顶栏下方，不能钻到横条底下。
+    const anchor = await page.eval(`(async () => {
+        document.querySelectorAll('#report-position-links button')[4].click();
+        await new Promise(r => setTimeout(r, 500));
+        const block = [...document.querySelectorAll('#reading-blocks .reading-block')][4];
+        const title = block.querySelector('.block-title');
+        const tr = title.getBoundingClientRect();
+        const topbarBottom = document.querySelector('.reveal-topbar').getBoundingClientRect().bottom;
+        const hit = document.elementFromPoint(tr.left + 4, tr.top + tr.height / 2);
+        return {
+            titleTop: Math.round(tr.top),
+            topbarBottom: Math.round(topbarBottom),
+            hiddenBehind: tr.top < topbarBottom,
+            hitIsOwn: !!(hit && block.contains(hit))
+        };
+    })()`);
+    assert.equal(anchor.hiddenBehind, false,
+        `锚点跳转后标题不应被吸顶栏盖住：${JSON.stringify(anchor)}`);
+    assert.equal(anchor.hitIsOwn, true,
+        `标题位置应命中目标块自身，实际命中别的元素：${JSON.stringify(anchor)}`);
     assertClean(page);
 });
 
@@ -606,24 +805,21 @@ test('复盘持久化：保存行动与 7 天提醒，刷新后仍可读取', { 
     assertClean(page);
 });
 
-test('AI 重试：失败后重试更新同一条档案而不是新增记录', { timeout: 50000 }, async t => {
+test('AI 失败：不再提供重试入口，保留本地解读且不重复归档', { timeout: 50000 }, async t => {
     const page = await newPage(t, { ai: true, failNext: 1 });
     await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'));
-    await finishSingleReading(page, 'E2E AI 重试');
-    await page.waitFor(() => !document.getElementById('btn-ai-retry').classList.contains('hidden'), 10000);
-    const before = await page.eval(`JSON.parse(localStorage.getItem('xingjian_history') || '[]')`);
-    assert.equal(before.length, 1);
-    assert.equal(before[0].ai, false);
-    const originalId = before[0].id;
-
-    await page.click('#btn-ai-retry');
-    await page.waitFor(() => !document.getElementById('ai-chat-block').classList.contains('hidden'), 10000);
-    const after = await page.eval(`JSON.parse(localStorage.getItem('xingjian_history') || '[]')`);
-    assert.equal(after.length, 1, 'AI 重试不得新增档案');
-    assert.equal(after[0].id, originalId, 'AI 重试应更新同一条档案');
-    assert.equal(after[0].ai, true);
-    assert.match(after[0].sections.synthesis, /E2E-MOCK-SYNTHESIS/);
-    assert.equal(mock.state.chatCalls, 2);
+    await finishSingleReading(page, 'E2E AI 失败无重试');
+    await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 10000);
+    const state = await page.eval(`(() => ({
+        retryButton: !!document.getElementById('btn-ai-retry'),
+        source: document.getElementById('report-source-footer-text').textContent,
+        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')
+    }))()`);
+    assert.equal(state.retryButton, false, 'AI 重试按钮已彻底移除，失败后不应再出现重试入口');
+    assert.equal(state.source, '本地解读', '失败后应保留本地解读的来源标注');
+    assert.equal(state.history.length, 1, '失败不应新增或重复档案');
+    assert.equal(state.history[0].ai, false, '失败归档应标记为本地解读');
+    assert.equal(mock.state.chatCalls, 1, '失败后不应自动重发请求');
     // 第一次 AI 请求由 mock 固定返回 502，浏览器会为此打印一条资源加载错误。
     assertClean(page, [/Failed to load resource: the server responded with a status of 502/]);
 });
@@ -1950,7 +2146,7 @@ test('AI：报告显示解读来源', { timeout: 40000 }, async t => {
     const page = await newPage(t, { ai: true });
     await finishSingleReading(page, 'E2E 解读来源');
     await page.waitFor(() => !document.getElementById('ai-chat-block').classList.contains('hidden'), 10000);
-    const text = await page.eval(`document.getElementById('report-source').textContent`);
+    const text = await page.eval(`document.getElementById('report-source-footer-text').textContent`);
     assert.match(text, /AI 解读/, 'AI 成功时应标注 AI 解读');
     assertClean(page);
 });
@@ -1976,15 +2172,13 @@ test('AI：生成中禁用保存长图，完成后恢复', { timeout: 50000 }, a
     assertClean(page);
 });
 
-test('AI：重试成功后焦点回到报告', { timeout: 50000 }, async t => {
-    // UF-10：AI 重试成功后焦点曾掉到 BODY。
+test('AI：生成失败后焦点仍停在报告上', { timeout: 50000 }, async t => {
+    // UF-10：AI 请求结束时焦点曾掉到 BODY。重试入口移除后，这条路径同样不能丢焦点。
     const page = await newPage(t, { ai: true, failNext: 1 });
-    await finishSingleReading(page, 'E2E 重试焦点');
-    await page.waitFor(() => !document.getElementById('btn-ai-retry').classList.contains('hidden'), 10000);
-    await page.click('#btn-ai-retry');
-    await page.waitFor(() => !document.getElementById('ai-chat-block').classList.contains('hidden'), 10000);
+    await finishSingleReading(page, 'E2E 失败后焦点');
+    await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 10000);
     const activeId = await page.eval(`document.activeElement ? document.activeElement.id : ''`);
-    assert.equal(activeId, 'reading-report', '重试成功后焦点应回到报告');
+    assert.equal(activeId, 'reading-report', 'AI 失败后焦点应留在报告上');
     assertClean(page, [/502/]);
 });
 
@@ -2218,7 +2412,7 @@ test('AI：缺 1 节时显示「部分回退」提示，标签仍是 AI 解读',
     const state = await page.eval(`({
         hidden: document.getElementById('report-partial-notice').classList.contains('hidden'),
         text: document.getElementById('report-partial-notice').textContent,
-        source: document.getElementById('report-source').textContent,
+        source: document.getElementById('report-source-footer-text').textContent,
         truncatedHidden: document.getElementById('report-truncated-notice').classList.contains('hidden')
     })`);
     assert.equal(state.hidden, false, '缺 1 节时应显示部分回退提示');
@@ -2478,7 +2672,7 @@ test('AI-06：生成中显示进度与取消，取消后保留本地解读', { t
     await page.click('#btn-ai-cancel');
     await page.waitFor(() => document.getElementById('ai-progress').classList.contains('hidden'), 10000);
     const state = await page.eval(`({
-        source: document.getElementById('report-source').textContent,
+        source: document.getElementById('report-source-footer-text').textContent,
         footer: document.getElementById('report-source-footer-text').textContent,
         blocks: document.getElementById('reading-blocks').textContent,
         toast: document.getElementById('toast').textContent,
@@ -2516,12 +2710,12 @@ test('AI-06：AI 超时提示明确并回退本地解读', { timeout: 60000 }, a
     await page.waitFor(() => /超时/.test(document.getElementById('toast').textContent), 15000);
     const state = await page.eval(`({
         toast: document.getElementById('toast').textContent,
-        source: document.getElementById('report-source').textContent,
-        retry: !document.getElementById('btn-ai-retry').classList.contains('hidden')
+        source: document.getElementById('report-source-footer-text').textContent,
+        retryButton: !!document.getElementById('btn-ai-retry')
     })`);
     assert.match(state.toast, /AI 回应超时（\d+ 秒）/, '超时提示应包含等待秒数');
     assert.equal(state.source, '本地解读');
-    assert.ok(state.retry, '超时后应给出重试入口');
+    assert.equal(state.retryButton, false, '重试入口已移除，超时后不应出现重试按钮');
     const timeoutFocus = await page.eval(`({ id: document.activeElement.id, tag: document.activeElement.tagName })`);
     assert.notEqual(timeoutFocus.tag, 'BODY', '超时后焦点不应掉到 BODY');
     assertClean(page);
@@ -2538,6 +2732,160 @@ test('AI-07：长解读保存时提示已精简', { timeout: 60000 }, async t =>
     })`);
     assert.match(state.toast, /部分解读内容过长，已精简保存/);
     assert.equal([...state.record.sections.positions[0].text].length, 2000, '落盘应按码点截断到 2000');
+    assertClean(page);
+});
+
+// ── 流式解读：一张一张出现 ──
+// 改造后 /api/chat 用 SSE 分块回包，app.js 每解析出一节就立刻写进对应牌位，
+// 于是「前几节已经是 AI 正文、后几节还挂着占位符」的中间态是真实存在的。
+// 这里把 mock 的块间隔调慢（streamChunkDelayMs），把这个窗口拉到几秒，
+// 浏览器侧才抓得住；默认 40ms/块时整份解读约 1s 收完，断言会变成看运气。
+// 抓中间态用 waitForPartialAiRender（轮询采样），收尾后再用 assertAiSectionsSettled 验收全文。
+
+test('流式：凯尔特十字 10 张逐张出现，中途仍留有占位符', { timeout: 90000 }, async t => {
+    const page = await newPage(t, { ai: true, streamChunkDelayMs: 220 });
+    const { partial, settled } = await runProgressiveReading(page, {
+        question: 'E2E 流式 凯尔特十字',
+        spread: 'celtic',
+        expectedCards: 10,
+        positionIds: CELTIC_POSITION_IDS
+    });
+
+    // 1) 中间态：必须在请求结束之前采到「部分正文 + 部分占位符」。
+    assert.ok(partial, '流式过程中应能抓到「部分已写、部分仍是占位符」的中间态');
+    assert.ok(partial.filledIds.length > 0, '中间态应至少有一张牌已经出现 AI 正文');
+    assert.ok(partial.pendingIds.length > 0, '中间态应还有牌位挂着占位符');
+    // 正文按牌位顺序到：最先落地的一定是第 1 张，占位符留在后面。
+    assert.equal(partial.filledIds[0], 'heart', '最先出现的应是第 1 张牌的正文');
+    const firstPendingIndex = CELTIC_POSITION_IDS.findIndex(id => partial.pendingIds.includes(id));
+    assert.ok(firstPendingIndex > 0, `占位符应留在后面的牌位上，实际第一个仍在等待的是 ${CELTIC_POSITION_IDS[firstPendingIndex]}`);
+    const pendingItem = partial.positions.find(entry => entry.id === partial.pendingIds[0]);
+    assert.match(pendingItem.text, /星见正在感应星轨/, '还没到的牌位应仍是占位符文案');
+
+    // 2) 收尾态：10 节牌位 + 串联 + 祝福全部换成 AI 正文。
+    assertAiSectionsSettled(settled, { expectedCards: 10, positionIds: CELTIC_POSITION_IDS });
+
+    // 3) 确实走的是流式路径：本页只发了一次 /api/chat，且请求体带 stream:true。
+    //    精确条数以页面网络记录为准（mock 的全局计数可能被别的用例的悬空请求污染）。
+    assert.equal(countChatRequests(page), 1, '凯尔特十字应只发起 1 次 /api/chat 请求');
+    assert.ok(mock.state.streamCalls >= 1, '应至少走了一次 SSE 流式回包');
+    assert.equal(mock.state.lastChatBody.stream, true, '请求体应带 stream:true');
+    assertClean(page);
+});
+
+test('流式：圣三角 3 张逐张出现', { timeout: 60000 }, async t => {
+    const page = await newPage(t, { ai: true, streamChunkDelayMs: 220 });
+    const { partial, settled } = await runProgressiveReading(page, {
+        question: 'E2E 流式 圣三角',
+        spread: 'trinity',
+        expectedCards: 3,
+        positionIds: TRINITY_POSITION_IDS
+    });
+
+    assert.ok(partial, '圣三角同样要能看到逐张出现');
+    assert.ok(partial.filledIds.length > 0, '中间态应至少有一节已经写成 AI 正文');
+    assert.equal(partial.filledIds[0], 'past', '最先出现的应是「过去」这一节');
+    // 3 张牌很短，中间态可能表现为「牌位都到了、串联/祝福还没到」，两种情况都算渐进渲染。
+    assert.ok(partial.pendingTotal > 0 || partial.synthesis.pending,
+        '中间态应仍有牌位或串联/祝福没到');
+
+    assertAiSectionsSettled(settled, { expectedCards: 3, positionIds: TRINITY_POSITION_IDS });
+    assert.equal(countChatRequests(page), 1, '圣三角应只发起 1 次 /api/chat 请求');
+    assert.ok(mock.state.streamCalls >= 1, '应至少走了一次 SSE 流式回包');
+    assert.equal(mock.state.lastChatBody.stream, true, '请求体应带 stream:true');
+    assertClean(page);
+});
+
+test('流式：二择一 3 张逐张出现', { timeout: 60000 }, async t => {
+    const page = await newPage(t, { ai: true, streamChunkDelayMs: 220 });
+    const { partial, settled } = await runProgressiveReading(page, {
+        question: 'E2E 流式 二择一',
+        spread: 'decision',
+        expectedCards: 3,
+        positionIds: DECISION_POSITION_IDS
+    });
+
+    assert.ok(partial, '二择一同样要能看到逐张出现');
+    assert.ok(partial.filledIds.length > 0, '中间态应至少有一节已经写成 AI 正文');
+    assert.equal(partial.filledIds[0], 'current', '最先出现的应是「当前处境」这一节');
+    assert.ok(partial.pendingTotal > 0 || partial.synthesis.pending,
+        '中间态应仍有牌位或串联/祝福没到');
+
+    assertAiSectionsSettled(settled, { expectedCards: 3, positionIds: DECISION_POSITION_IDS });
+    assert.equal(countChatRequests(page), 1, '二择一应只发起 1 次 /api/chat 请求');
+    assert.ok(mock.state.streamCalls >= 1, '应至少走了一次 SSE 流式回包');
+    assert.equal(mock.state.lastChatBody.stream, true, '请求体应带 stream:true');
+    assertClean(page);
+});
+
+test('流式：网关在第一帧前失败，整份回退本地解读', { timeout: 60000 }, async t => {
+    // failNext 的失败发生在 SSE 第一帧之前，mock 与 server.js 一样回的是 JSON 错误信封。
+    // 前端拿到 502 之后必须整份回退，不能留下半截流式正文或占位符。
+    const page = await newPage(t, { ai: true, failNext: 1, streamChunkDelayMs: 220 });
+    await finishSingleReading(page, 'E2E 流式 失败回退');
+    await waitForAiSettled(page);
+
+    const state = await page.eval(`({
+        source: document.getElementById('report-source-footer-text').textContent,
+        blocksText: document.getElementById('reading-blocks').textContent,
+        toast: document.getElementById('toast').textContent,
+        pending: document.querySelectorAll('#reading-blocks .ai-generating').length,
+        saveDisabled: document.getElementById('btn-save-report').disabled,
+        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')
+    })`);
+    assert.equal(state.source, '本地解读', '流式失败后来源应为本地解读');
+    assert.equal(state.pending, 0, '失败后不应残留占位符');
+    assert.doesNotMatch(state.blocksText, /星见正在感应星轨/, '失败后正文应恢复成本地解读');
+    assert.match(state.toast, /已为你保留完整的本地解读/, '失败后应提示已回退本地解读');
+    assert.equal(state.saveDisabled, false, '失败后保存长图应恢复可用');
+    assert.equal(state.history.length, 1, '失败后应只留一条档案，不该新增记录');
+    assert.equal(state.history[0].ai, false, '回退的档案应标记为未使用 AI');
+    // 首帧前失败走 JSON 错误信封，前端表现为整份回退、没有任何 SSE 正文。
+    // 请求条数以页面网络记录为准（mock 的全局计数可能被别的用例的悬空请求污染）。
+    assert.equal(countChatRequests(page), 1, '失败后不应自动重发请求');
+    assert.equal(mock.state.lastChatBody.stream, true, '前端确实按流式发起请求');
+    // 502 是浏览器自己对失败请求打的日志，属于预期内。
+    assertClean(page, [/502/]);
+});
+
+test('流式：生成中途取消，回退本地解读并解锁保存', { timeout: 60000 }, async t => {
+    const page = await newPage(t, { ai: true, streamChunkDelayMs: 220 });
+    await finishSingleReading(page, 'E2E 流式 取消');
+    // 等到「已有正文落地、后面还没到齐」再取消，确保打断的是真正的流式传输中途。
+    const partial = await waitForPartialAiRender(page, SINGLE_POSITION_IDS);
+    assert.ok(partial, '取消前应至少有一节已经写成 AI 正文');
+
+    const locked = await page.eval(`({
+        disabled: document.getElementById('btn-save-report').disabled,
+        lock: document.getElementById('btn-save-report').dataset.aiLock || '',
+        cancelVisible: !document.getElementById('btn-ai-cancel').classList.contains('hidden')
+    })`);
+    assert.equal(locked.disabled, true, '生成中保存长图应被禁用');
+    assert.equal(locked.lock, '1', '生成中应打上 aiLock 标记');
+    assert.equal(locked.cancelVisible, true, '生成中应能点到取消');
+
+    await page.click('#btn-ai-cancel');
+    await waitForAiSettled(page);
+
+    const state = await page.eval(`({
+        source: document.getElementById('report-source-footer-text').textContent,
+        blocksText: document.getElementById('reading-blocks').textContent,
+        toast: document.getElementById('toast').textContent,
+        pending: document.querySelectorAll('#reading-blocks .ai-generating').length,
+        saveDisabled: document.getElementById('btn-save-report').disabled,
+        lock: document.getElementById('btn-save-report').dataset.aiLock || '',
+        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')
+    })`);
+    assert.equal(state.pending, 0, '取消后所有 .ai-generating 都应清空');
+    assert.equal(state.source, '本地解读', '取消后来源应回落到本地解读');
+    assert.doesNotMatch(state.blocksText, /E2E-MOCK-/, '取消后不应留下半截 AI 正文');
+    assert.match(state.toast, /已取消 AI 生成/, '取消后应提示已取消 AI 生成');
+    assert.equal(state.saveDisabled, false, '取消后保存长图应解锁');
+    assert.equal(state.lock, '', '取消后 aiLock 标记应清除');
+    assert.equal(state.history.length, 1, '取消后应只留一条档案');
+    assert.equal(state.history[0].ai, false, '取消后档案应标记为本地解读');
+    assert.equal(countChatRequests(page), 1, '取消的这次请求应只发一次');
+    assert.ok(mock.state.streamCalls >= 1, '这次被取消的请求也是流式请求');
     assertClean(page);
 });
 
@@ -2558,14 +2906,14 @@ test('AI-01：模型不写【】标记时仍按行首标记分段', { timeout: 6
     const page = await newPage(t, { ai: true, aiText: bareText });
     await startDraw(page, { question: 'E2E AI-01 裸标记', spread: 'trinity' });
     await autoDrawAndReveal(page, 3);
-    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source-footer-text').textContent), 15000);
     const state = await page.eval(`({
         first: document.getElementById('reading-past-text').textContent.trim(),
         second: document.getElementById('reading-present-text').textContent.trim(),
         third: document.getElementById('reading-future-text').textContent.trim(),
         synthesis: document.getElementById('reading-synthesis-text').textContent.trim(),
         blessing: document.getElementById('reading-blessing-text').textContent.trim(),
-        source: document.getElementById('report-source').textContent
+        source: document.getElementById('report-source-footer-text').textContent
     })`);
     assert.equal(state.first, 'AI-BARE-FIRST 过去的位置解读。', '「牌1」独占一行应被识别');
     assert.equal(state.second, 'AI-BARE-SECOND 现在的位置解读。', '「牌2：」带冒号应被识别');
@@ -2597,7 +2945,7 @@ test('AI-01：标记写成「【串联系】」这类近似写法也能分段', 
     const page = await newPage(t, { ai: true, aiText: text });
     await startDraw(page, { question: 'E2E AI-01 近似标记', spread: 'trinity' });
     await autoDrawAndReveal(page, 3);
-    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source-footer-text').textContent), 15000);
     const state = await page.eval(`({
         third: document.getElementById('reading-future-text').textContent.trim(),
         synthesis: document.getElementById('reading-synthesis-text').textContent.trim(),
@@ -2625,6 +2973,8 @@ test('AI-01：正文里提到「牌1」不会被当成段落标记', { timeout: 
     ].join('\n');
     const page = await newPage(t, { ai: true, aiText: text });
     await finishSingleReading(page, 'E2E AI-01 行内提及');
+    // 流式渲染下报告先出现、正文后到齐：先等解读收尾，否则读到的是占位符。
+    await waitForAiSettled(page);
     const synthesis = await page.eval("document.getElementById('reading-synthesis-text').textContent.trim()");
     assert.equal(synthesis, 'AI-INLINE-SYNTHESIS 这里提到牌1的意象，但不在行首。', '行内提及不应切断段落');
     assertClean(page);
@@ -2636,7 +2986,7 @@ test('报告：结论卡已移除，第一个块直接是第一张牌的解读',
     // 第一个子元素就是第一个牌位块，中间不能再插一张卡把牌位解读压到第二屏。
     const page = await newPage(t, { ai: true });
     await finishSingleReading(page, 'E2E 无结论卡');
-    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source-footer-text').textContent), 15000);
     const single = await page.eval(`(() => {
         const container = document.getElementById('reading-blocks');
         const first = container.firstElementChild;
@@ -2662,7 +3012,7 @@ test('报告：结论卡已移除，第一个块直接是第一张牌的解读',
     const page2 = await newPage(t, { ai: true });
     await startDraw(page2, { question: 'E2E 无结论卡 圣三角', spread: 'trinity' });
     await autoDrawAndReveal(page2, 3);
-    await page2.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    await page2.waitFor(() => /AI/.test(document.getElementById('report-source-footer-text').textContent), 15000);
     const trinity = await page2.eval(`(() => {
         const container = document.getElementById('reading-blocks');
         const first = container.firstElementChild;
@@ -2698,7 +3048,7 @@ test('报告：【串联】按原文完整展示，不摘句也不截句', { tim
     ].join('\n');
     const page = await newPage(t, { ai: true, aiText: text });
     await finishSingleReading(page, 'E2E 串联不剪句');
-    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source-footer-text').textContent), 15000);
     const state = await page.eval(`(() => {
         const el = document.getElementById('reading-synthesis-text');
         const clone = el.cloneNode(true);
@@ -2739,7 +3089,7 @@ test('报告：串联多段渲染成 <br><br>，追问与回看两条链路都�
     await waitForCardReady(page);
     await page.click('#reveal-cards-display .tarot-card-3d');
     await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'));
-    await page.waitFor(() => /AI/.test(document.getElementById('report-source').textContent), 15000);
+    await page.waitFor(() => /AI/.test(document.getElementById('report-source-footer-text').textContent), 15000);
 
     const render = await page.eval(`(() => {
         const el = document.getElementById('reading-synthesis-text');
@@ -2874,28 +3224,18 @@ test('AI-10：追问草稿刷新后恢复且不写入长期存储', { timeout: 6
     assertClean(page);
 });
 
-test('AI-02：429 显示冷却倒计时，结束后自动恢复', { timeout: 60000 }, async t => {
+test('AI-02：429 提示等待秒数并回退本地解读，不提供冷却按钮', { timeout: 60000 }, async t => {
     const page = await newPage(t, { ai: true, failNext: 1, failStatus: 429, retryAfter: 3 });
     await finishSingleReading(page, 'E2E AI-02 冷却');
-    await page.waitFor(() => !document.getElementById('btn-ai-retry').classList.contains('hidden'), 10000);
-    let state = await page.eval(`({
+    await page.waitFor(() => /请求过于频繁/.test(document.getElementById('toast').textContent), 10000);
+    const state = await page.eval(`({
         toast: document.getElementById('toast').textContent,
-        disabled: document.getElementById('btn-ai-retry').disabled,
-        label: document.getElementById('btn-ai-retry').textContent,
-        source: document.getElementById('report-source').textContent
+        retryButton: !!document.getElementById('btn-ai-retry'),
+        source: document.getElementById('report-source-footer-text').textContent
     })`);
     assert.match(state.toast, /请求过于频繁，请 3 秒后再试/);
-    assert.equal(state.disabled, true, '冷却期间重试按钮应禁用');
-    assert.match(state.label, /冷却中 \d+ 秒/);
+    assert.equal(state.retryButton, false, '重试入口已移除，429 不应再渲染冷却倒计时按钮');
     assert.equal(state.source, '本地解读');
-
-    await new Promise(resolve => setTimeout(resolve, 3600));
-    state = await page.eval(`({
-        disabled: document.getElementById('btn-ai-retry').disabled,
-        label: document.getElementById('btn-ai-retry').textContent
-    })`);
-    assert.equal(state.disabled, false, '冷却结束后按钮应自动恢复');
-    assert.doesNotMatch(state.label, /冷却中/);
     assertClean(page, [/429/]);
 });
 
@@ -2946,28 +3286,34 @@ test('AI-03：追问气泡与报告正文字号同一层级', { timeout: 50000 }
     assertClean(page);
 });
 
-test('AI-04：长报告滚动后仍能看到来源标注', { timeout: 60000 }, async t => {
+test('AI-04：长报告滚动到底部仍能看到来源标注', { timeout: 60000 }, async t => {
+    // 顶栏的来源徽标已移除（只留「返回首页」），来源标注现在只出现在报告末尾。
+    // 因此这条用例改为校验：滚到报告最末端时来源标注可见，且返回首页按钮始终可达。
     const page = await newPage(t, { ai: true, longAi: true });
     await finishSingleReading(page, 'E2E AI-04 来源');
-    await page.waitFor(() => /AI 解读/.test(document.getElementById('report-source').textContent), 15000);
+    await page.waitFor(() => /AI 解读/.test(document.getElementById('report-source-footer-text').textContent), 15000);
     await page.eval(`(() => {
-        const report = document.getElementById('reading-report');
-        report.scrollIntoView({ block: 'start' });
-        window.scrollBy(0, 900);
+        const footer = document.getElementById('report-source-footer');
+        footer.scrollIntoView({ block: 'center' });
     })()`);
     await new Promise(resolve => setTimeout(resolve, 300));
     const state = await page.eval(`(() => {
-        const badge = document.getElementById('report-source').getBoundingClientRect();
+        const badge = document.getElementById('report-source-footer-text').getBoundingClientRect();
+        const back = document.getElementById('btn-reveal-back').getBoundingClientRect();
         return {
             top: badge.top,
             bottom: badge.bottom,
             viewport: innerHeight,
+            backTop: back.top,
+            backBottom: back.bottom,
             footer: document.getElementById('report-source-footer-text').textContent
         };
     })()`);
     assert.ok(state.top >= 0 && state.bottom <= state.viewport,
-        `滚动到报告中段后来源徽标仍应在视口内：${JSON.stringify(state)}`);
-    assert.equal(state.footer, 'AI 解读', '来源徽标不应暴露具体模型名称');
+        `滚动到报告末尾后来源标注应在视口内：${JSON.stringify(state)}`);
+    assert.ok(state.backTop >= 0 && state.backBottom <= state.viewport,
+        `滚动到报告末尾后「返回首页」仍应留在视口内：${JSON.stringify(state)}`);
+    assert.equal(state.footer, 'AI 解读', '来源标注不应暴露具体模型名称');
     assertClean(page);
 });
 
@@ -3072,7 +3418,7 @@ test('AI-06：旧局请求晚到不会清掉新局的进度与保存锁', { time
     assert.match(mid.progressText, /已等待 \d+ 秒/, '新局计时不应被旧局清掉');
     assert.equal(mid.saveDisabled, true, '新局生成中应保持保存锁定');
     assert.equal(mid.aiLock, '1', '新局生成中应保持 aiLock');
-    await page.waitFor(() => /AI 解读/.test(document.getElementById('report-source').textContent), 30000);
+    await page.waitFor(() => /AI 解读/.test(document.getElementById('report-source-footer-text').textContent), 30000);
     const history = await page.eval(`JSON.parse(localStorage.getItem('xingjian_history') || '[]')`);
     assert.equal(history.length, 2, '两局应各留一条档案');
     assert.equal(new Set(history.map(record => record.id)).size, 2, '两局档案不应重复');
@@ -3157,7 +3503,7 @@ test('R4-A1：网关不可达与模型超时的提示文案可区分', { timeout
     await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'), 10000);
     await finishSingleReading(page, 'E2E R4 网关不可达');
     await page.waitFor(() => /无法连接 AI 网关/.test(document.getElementById('toast').textContent), 15000);
-    assert.equal(await page.eval(`document.getElementById('report-source').textContent`), '本地解读');
+    assert.equal(await page.eval(`document.getElementById('report-source-footer-text').textContent`), '本地解读');
     assertClean(page, [/ERR_BLOCKED_BY_CLIENT|Failed to load resource/]);
 });
 
@@ -3169,9 +3515,9 @@ test('R4-A2：截断的长解读标注「已截断」并保留提示', { timeout
     ].join('\n');
     const page = await newPage(t, { ai: true, truncated: true, truncatedReason: 'length', aiText: longTruncated });
     await finishSingleReading(page, 'E2E R4 截断长文');
-    await page.waitFor(() => /已截断/.test(document.getElementById('report-source').textContent), 10000);
+    await page.waitFor(() => /已截断/.test(document.getElementById('report-source-footer-text').textContent), 10000);
     const state = await page.eval(`({
-        source: document.getElementById('report-source').textContent,
+        source: document.getElementById('report-source-footer-text').textContent,
         noticeHidden: document.getElementById('report-truncated-notice').classList.contains('hidden'),
         text: document.getElementById('reading-blocks').textContent,
         history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0]
@@ -3193,7 +3539,7 @@ test('R4-FR02：每日一抽截断后刷新回看，仍标注「已截断」并�
     await page.click('#btn-daily');
     await waitForCardReady(page);
     await page.click('#reveal-cards-display .tarot-card-3d');
-    await page.waitFor(() => document.getElementById('report-source').textContent === 'AI 解读（已截断）', 15000);
+    await page.waitFor(() => document.getElementById('report-source-footer-text').textContent === 'AI 解读（已截断）', 15000);
     const first = await page.eval(`JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0]`);
     assert.equal(first.truncated, true, '档案应保存截断标记');
     assert.equal(first.truncatedReason, 'length');
@@ -3203,7 +3549,7 @@ test('R4-FR02：每日一抽截断后刷新回看，仍标注「已截断」并�
     await page.click('#btn-daily');
     await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 15000);
     const state = await page.eval(`({
-        source: document.getElementById('report-source').textContent,
+        source: document.getElementById('report-source-footer-text').textContent,
         noticeHidden: document.getElementById('report-truncated-notice').classList.contains('hidden')
     })`);
     assert.equal(state.source, 'AI 解读（已截断）', '回看应恢复截断来源标记');
@@ -3225,7 +3571,7 @@ test('R4-A3：截断且正文过短时回退本地解读，不冒充完整解读
     await finishSingleReading(page, 'E2E R4 短截断');
     await page.waitFor(() => /截断/.test(document.getElementById('toast').textContent), 10000);
     const state = await page.eval(`({
-        source: document.getElementById('report-source').textContent,
+        source: document.getElementById('report-source-footer-text').textContent,
         noticeHidden: document.getElementById('report-truncated-notice').classList.contains('hidden'),
         history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0]
     })`);
@@ -3239,7 +3585,7 @@ test('R4-A4：结构化拒答回退本地解读并明确提示', { timeout: 6000
     const page = await newPage(t, { ai: true, refusal: true });
     await finishSingleReading(page, 'E2E R4 结构化拒答');
     await page.waitFor(() => /模型拒绝/.test(document.getElementById('toast').textContent), 10000);
-    assert.equal(await page.eval(`document.getElementById('report-source').textContent`), '本地解读');
+    assert.equal(await page.eval(`document.getElementById('report-source-footer-text').textContent`), '本地解读');
     assertClean(page);
 });
 
@@ -3259,7 +3605,7 @@ test('R4-FR03：无分段的长纯文本按「未按格式返回」回退，不�
     await finishSingleReading(page, 'E2E R4 无分段长文');
     await page.waitFor(() => /未按分段格式返回/.test(document.getElementById('toast').textContent), 10000);
     const state = await page.eval(`({
-        source: document.getElementById('report-source').textContent,
+        source: document.getElementById('report-source-footer-text').textContent,
         history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0],
         text: document.getElementById('reading-synthesis-text').textContent
     })`);
@@ -3277,7 +3623,7 @@ test('R4-FR03：无分段且被截断的长文本优先提示「截断」', { ti
     await page.waitFor(() => /截断/.test(document.getElementById('toast').textContent), 10000);
     const state = await page.eval(`({
         toast: document.getElementById('toast').textContent,
-        source: document.getElementById('report-source').textContent,
+        source: document.getElementById('report-source-footer-text').textContent,
         history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0]
     })`);
     assert.match(state.toast, /截断/, '被截断时应优先说明截断');
@@ -3287,17 +3633,18 @@ test('R4-FR03：无分段且被截断的长文本优先提示「截断」', { ti
     assertClean(page);
 });
 
-test('R4-A5：401 时徽标变为认证失败，重试成功后恢复在线', { timeout: 90000 }, async t => {
+test('R4-A5：401 时徽标变为认证失败，报告回退本地解读', { timeout: 90000 }, async t => {
     const page = await newPage(t, { ai: true, failNext: 1, failStatus: 401 });
     await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'), 10000);
     await finishSingleReading(page, 'E2E R4 认证失败');
     await page.waitFor(() => /认证失败/.test(document.getElementById('ai-status-badge').textContent), 10000);
     assert.match(await page.eval(`document.getElementById('ai-status-badge').textContent`), /🔴 AI 认证失败/);
-
-    await page.waitFor(() => !document.getElementById('btn-ai-retry').classList.contains('hidden'), 10000);
-    await page.click('#btn-ai-retry');
-    await page.waitFor(() => document.getElementById('report-source').textContent === 'AI 解读', 20000);
-    assert.match(await page.eval(`document.getElementById('ai-status-badge').textContent`), /🟢 AI 星见在线/);
+    const state = await page.eval(`({
+        retryButton: !!document.getElementById('btn-ai-retry'),
+        source: document.getElementById('report-source-footer-text').textContent
+    })`);
+    assert.equal(state.retryButton, false, '重试入口已移除，401 后不应出现重试按钮');
+    assert.equal(state.source, '本地解读', '401 后报告应回退到本地解读');
     assertClean(page, [/401/]);
 });
 
@@ -3450,6 +3797,8 @@ test('R4-B2：超长无空格解读在分享预览中不横向溢出', { timeout
     const longAi = ['【牌1】', 'E2E 溢出解读', '【串联】', 'X'.repeat(400), '【祝福】', 'Y'.repeat(200)].join('\n');
     const page = await newPage(t, { ai: true, aiText: longAi });
     await finishSingleReading(page, 'E2E R4 分享溢出');
+    // 分享面板会被 .ai-generating 守卫拦下（toast「星见还在编织解读…」），先等流式收完。
+    await waitForAiSettled(page);
     await page.click('#btn-share-report');
     await page.waitFor(() => !document.getElementById('share-panel').classList.contains('hidden'), 10000);
     await page.eval(`(() => {
@@ -3477,6 +3826,8 @@ test('R4-B3：分享文本按字形截断，不拆散 ZWJ 家庭 emoji', { timeo
     const longAi = ['【牌1】', 'E2E 字形解读', '【串联】', family.repeat(240), '【祝福】', 'E2E 祝福'].join('\n');
     const page = await newPage(t, { ai: true, aiText: longAi });
     await finishSingleReading(page, 'E2E R4 字形截断');
+    // 同上：分享面板在解读流式收完之前打不开。
+    await waitForAiSettled(page);
     await page.click('#btn-share-report');
     await page.waitFor(() => !document.getElementById('share-panel').classList.contains('hidden'), 10000);
     await page.eval(`(() => {

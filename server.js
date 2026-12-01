@@ -21,6 +21,9 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const path = require('path');
+// 上游 SSE 是按字节到达的：一个中文字符可能被切在两个 chunk 之间，
+// 直接 chunk.toString() 会把它劈成两个替换字符，所以要用流式解码器跨块拼字节。
+const { StringDecoder } = require('string_decoder');
 
 // 先加载 .env，再读取任何 process.env：否则 .env 里的 PORT/TAROT_USAGE_LOG/
 // TAROT_GATEWAY_URL 会被下面的常量提前求值而忽略。
@@ -652,6 +655,445 @@ function upstreamErrorMessage(status) {
     return 'AI 网关暂时不可用';
 }
 
+// ---------- 流式转发（SSE） ----------
+// 为什么需要这一段：整段解读要连续生成 40–115 秒。旧实现把上游响应全部缓冲到 'end' 才回包，
+// 对浏览器前面的 Cloudflare 来说这就是一个上百秒不吐字节的慢请求，约 100 秒时被 524 掐断，
+// 前端随即退回本地解读——用户看到的就是「模型繁忙等太久 → AI 退化成 本地解读」。
+// 改成边生成边下发后，连接一直在动，524 就不会再触发。
+//
+// 浏览器只认本项目自己的最小帧协议（上游三家的方言差异全收在下面的解析器里）：
+//   增量  data: {"text":"..."}
+//   结束  data: {"done":true,"truncated":<bool>,"truncatedReason":"<string>"}
+//   失败  data: {"error":"...","message":"...","upstream_status":<n>}（只在响应头已发出后才用）
+
+// 上游请求参数与非流式共用，避免把超时/证书/头这些部署细节抄成两份。
+function upstreamRequestOptions(bodyText) {
+    return {
+        host: PROVIDER.host,
+        port: PROVIDER.port,
+        path: PROVIDER.path,
+        method: 'POST',
+        ...(PROVIDER.protocol === 'https:' ? { agent: PROVIDER.pinned ? agent : systemAgent } : {}),
+        headers: upstreamHeaders(PROVIDER.format, bodyText),
+        // 客户端按输出预算动态放宽超时（7500 token 的凯尔特十字可达 300 秒），
+        // 服务端必须比客户端更宽，否则前端还没超时、网关先被掐断。
+        // 360000 > AI.timeoutFor(7500) = 300000，留 60 秒余量。
+        timeout: 360000
+    };
+}
+
+// 流里的 usage 常常只出现在最后一个 chunk。同一字段取最后出现的值：
+// Anthropic 的 message_start 会先给一个占位的 output_tokens，真正的值在 message_delta。
+function mergeStreamUsage(target, incoming) {
+    if (!incoming || typeof incoming !== 'object') return target;
+    const merged = target || {};
+    for (const key of Object.keys(incoming)) {
+        const value = incoming[key];
+        if (typeof value === 'number' && Number.isFinite(value)) merged[key] = value;
+    }
+    return merged;
+}
+
+// 把上游 SSE 翻成「正文增量 + 截断信号 + usage」，只做归一化、不碰响应，
+// 这样调用方还能在解析不出东西时改走降级路径。
+function createUpstreamStreamParser(format) {
+    let buffer = '';
+    let sawDelta = false;
+    // 是否认出过至少一个符合该格式的事件。认不出就说明上游没按 SSE 说话，
+    // 由调用方降级成「整块文本一次性下发」，不能静默丢内容。
+    let recognized = false;
+    let truncated = false;
+    let truncatedReason = '';
+    let refusing = false;
+    let apiError = '';
+    let usage = null;
+    // 单个事件块离谱地长通常意味着上游根本不是 SSE（比如整个响应体没有空行），
+    // 继续缓冲只会白占内存，直接停解析、留给降级路径。
+    let broken = false;
+
+    const handleEvent = (eventName, event, deltas) => {
+        const type = typeof event.type === 'string' ? event.type : eventName;
+        // 三家都会用 {type:'error'} 或 {error:{...}} 表示流内失败，正文再走就没意义了。
+        if (type === 'error' || (event.error && typeof event.error === 'object')) {
+            const raw = event.error && typeof event.error.message === 'string' ? event.error.message : event.message;
+            apiError = String(raw || '上游流式返回错误').slice(0, 200);
+            return;
+        }
+        if (format === 'openai') {
+            // OpenAI Chat Completions：正文在 choices[0].delta.content。
+            if (!Array.isArray(event.choices)) return;
+            recognized = true;
+            const choice = event.choices[0] || {};
+            const delta = choice.delta || {};
+            if (typeof delta.content === 'string' && delta.content) deltas.push(delta.content);
+            // 少数代理收到 stream 仍只在最后一帧给完整 message，这也要接住。
+            else if (choice.message && typeof choice.message.content === 'string' && choice.message.content) {
+                deltas.push(choice.message.content);
+            }
+            if (typeof delta.refusal === 'string' && delta.refusal.trim()) refusing = true;
+            if (choice.finish_reason === 'length') {
+                truncated = true;
+                truncatedReason = 'length';
+            }
+            usage = mergeStreamUsage(usage, event.usage);
+            return;
+        }
+        if (format === 'anthropic') {
+            // Anthropic Messages：正文在 content_block_delta.delta.text，截断看 message_delta.stop_reason。
+            if (typeof type !== 'string' || !type) return;
+            if (type === 'content_block_delta') {
+                recognized = true;
+                const delta = event.delta || {};
+                if (typeof delta.text === 'string' && delta.text) deltas.push(delta.text);
+                return;
+            }
+            if (type === 'message_start') {
+                recognized = true;
+                usage = mergeStreamUsage(usage, event.message && event.message.usage);
+                return;
+            }
+            if (type === 'message_delta') {
+                recognized = true;
+                const delta = event.delta || {};
+                if (delta.stop_reason === 'max_tokens') {
+                    truncated = true;
+                    truncatedReason = 'max_tokens';
+                }
+                if (delta.stop_reason === 'refusal') refusing = true;
+                usage = mergeStreamUsage(usage, event.usage);
+                return;
+            }
+            if (type.startsWith('message_') || type.startsWith('content_block_') || type === 'ping') {
+                recognized = true;
+            }
+            return;
+        }
+        // Responses API：正文在 response.output_text.delta 的 delta 字段，
+        // 截断看 response.completed / response.incomplete 里的 status。
+        if (typeof type !== 'string' || !type) return;
+        if (type === 'response.output_text.delta') {
+            recognized = true;
+            if (typeof event.delta === 'string' && event.delta) deltas.push(event.delta);
+            return;
+        }
+        if (type === 'response.completed' || type === 'response.incomplete' || type === 'response.failed') {
+            recognized = true;
+            const response = event.response || {};
+            const status = String(response.status || (type === 'response.incomplete' ? 'incomplete' : ''));
+            if (status === 'incomplete') {
+                truncated = true;
+                truncatedReason = String((response.incomplete_details || {}).reason || 'incomplete');
+            }
+            if (type === 'response.failed') {
+                const err = response.error || {};
+                apiError = String(err.message || '上游流式返回错误').slice(0, 200);
+            }
+            if (response.refusal) refusing = true;
+            usage = mergeStreamUsage(usage, response.usage);
+            return;
+        }
+        // created / in_progress / output_item.* / content_part.* 等只是进度信号，没有正文。
+        if (type.startsWith('response.')) recognized = true;
+    };
+
+    const handleBlock = (block, deltas) => {
+        let eventName = '';
+        const dataLines = [];
+        for (const rawLine of block.split('\n')) {
+            const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
+            if (!line || line.startsWith(':')) continue; // 空行与注释（心跳）都不是数据
+            const colon = line.indexOf(':');
+            const field = colon === -1 ? line : line.slice(0, colon);
+            let value = colon === -1 ? '' : line.slice(colon + 1);
+            if (value.startsWith(' ')) value = value.slice(1);
+            if (field === 'event') eventName = value;
+            else if (field === 'data') dataLines.push(value);
+        }
+        if (dataLines.length === 0) return;
+        const data = dataLines.join('\n');
+        if (data === '[DONE]') return; // OpenAI 风格的结束标记，本身不带正文
+        let event;
+        try {
+            event = JSON.parse(data);
+        } catch {
+            return; // 非 JSON 的心跳/噪声，跳过但不影响后续事件
+        }
+        if (!event || typeof event !== 'object') return;
+        handleEvent(eventName, event, deltas);
+    };
+
+    return {
+        // 返回这一段字节里解析出的正文增量；跨 chunk 的半条事件留在 buffer 里等下一段。
+        push(text) {
+            const deltas = [];
+            if (broken || !text) return deltas;
+            buffer += text;
+            let match;
+            while ((match = /\r?\n\r?\n/.exec(buffer))) {
+                const block = buffer.slice(0, match.index);
+                buffer = buffer.slice(match.index + match[0].length);
+                handleBlock(block, deltas);
+            }
+            if (buffer.length > 512 * 1024) {
+                broken = true;
+                buffer = '';
+            }
+            if (deltas.length > 0) sawDelta = true;
+            return deltas;
+        },
+        // 流结束后把缓冲区里没带尾部空行的最后一条事件也吃掉，再交出汇总结果。
+        finish() {
+            const deltas = [];
+            if (!broken && buffer.trim()) {
+                const rest = buffer;
+                buffer = '';
+                handleBlock(rest, deltas);
+            }
+            if (deltas.length > 0) sawDelta = true;
+            if (usage && format === 'anthropic') {
+                // 与 normalizeUpstream 保持一致：input_tokens 不含缓存命中部分，
+                // 账本要对账，就把 cache_creation / cache_read 加回输入侧。
+                const cached = Number(usage.cache_creation_input_tokens || 0) + Number(usage.cache_read_input_tokens || 0);
+                if (cached > 0) usage.input_tokens = Number(usage.input_tokens || 0) + cached;
+            }
+            return {
+                deltas,
+                sawDelta,
+                recognized,
+                truncated,
+                truncatedReason,
+                refusal: refusing,
+                apiError,
+                usage
+            };
+        }
+    };
+}
+
+// 降级：上游没按 SSE 回包（整段 JSON 直接吐回来、或者被中间设备截成一段文本）。
+// 能按该格式的普通响应解析出正文就取正文，否则原文照发——宁可粗糙，也不能静默丢内容。
+function recoverStreamText(format, rawText) {
+    const text = String(rawText || '').trim();
+    if (!text) return null;
+    let parsed;
+    try {
+        parsed = JSON.parse(text);
+    } catch {
+        return { text };
+    }
+    if (!parsed || typeof parsed !== 'object') return { text };
+    if (parsed.error) {
+        const raw = typeof parsed.error === 'string' ? parsed.error : (parsed.error && parsed.error.message) || '';
+        return { text: '', error: String(raw || '上游返回错误').slice(0, 200) };
+    }
+    const normalized = normalizeUpstream(format, parsed);
+    const parts = [];
+    for (const item of Array.isArray(normalized.output) ? normalized.output : []) {
+        if (!Array.isArray(item && item.content)) continue;
+        for (const part of item.content) {
+            if (part && part.type === 'output_text' && typeof part.text === 'string') parts.push(part.text);
+        }
+    }
+    const joined = parts.join('\n').trim();
+    return {
+        // 结构化响应里连正文都找不到时，原文照发也比静默丢内容强。
+        text: joined || text,
+        truncated: Boolean(normalized.truncated),
+        truncatedReason: normalized.truncatedReason || '',
+        refusal: Boolean(normalized.refusal),
+        usage: normalized.usage
+    };
+}
+
+// 流式应答：请求体带 stream:true 时走这里，把上游增量逐块转发给浏览器。
+function streamChat(req, res, { input, maxTokens, reasoning }) {
+    const body = buildUpstreamBody(PROVIDER.format, input, maxTokens, reasoning);
+    // 三种 format 的流式开关都叫顶层 stream；各家内部字段由上面的解析器分别认。
+    body.stream = true;
+    const bodyText = JSON.stringify(body);
+    const transport = PROVIDER.protocol === 'http:' ? http : https;
+    const opts = upstreamRequestOptions(bodyText);
+    // 只是提示：少数网关靠 Accept 决定按事件流还是整段回包。
+    opts.headers = { ...opts.headers, Accept: 'text/event-stream' };
+
+    const streamHeaders = {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        // 事件流必须禁缓存：任何中间层缓存住整段就退化成旧行为。
+        'Cache-Control': 'no-cache',
+        'Connection': 'keep-alive',
+        // Nginx 一类反代默认会缓冲响应体，关掉才看得到逐块到达。
+        'X-Accel-Buffering': 'no',
+        ...SECURITY_HEADERS
+    };
+
+    let responded = false;   // 响应头是否已经发给浏览器
+    let upstreamDone = false;
+    let clientGone = false;
+
+    const abortUpstream = () => {
+        if (!upstreamDone) up.destroy();
+    };
+    // 响应头一旦发出就不能再改状态码，JSON 信封与错误帧的分界全看 responded。
+    const ensureHeaders = () => {
+        if (responded) return;
+        responded = true;
+        res.writeHead(200, streamHeaders);
+    };
+    const respondJson = (status, obj) => {
+        if (responded || clientGone || res.destroyed) return;
+        responded = true;
+        sendJson(res, status, obj);
+    };
+    const writeFrame = obj => {
+        if (clientGone || res.destroyed || res.writableEnded) return;
+        ensureHeaders();
+        res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    };
+    const writeDelta = text => { if (text) writeFrame({ text }); };
+    // 失败收尾：响应头还没发出去就用 JSON 信封（前端 err.status / upstreamStatus 语义不变），
+    // 已经发出去了就只能补一帧错误再断开。
+    const failStream = (status, obj) => {
+        if (clientGone || res.destroyed || res.writableEnded) return;
+        if (!responded) return respondJson(status, obj);
+        res.write(`data: ${JSON.stringify(obj)}\n\n`);
+        res.end();
+    };
+
+    const up = transport.request(opts, upRes => {
+        // 非 2xx：上游一个增量都不给就失败了，此时还没发过响应头，
+        // 沿用与非流式完全一致的 JSON 错误信封，前端不需要知道这里走过流式分支。
+        if (upRes.statusCode < 200 || upRes.statusCode >= 300) {
+            const chunks = [];
+            let size = 0;
+            upRes.on('data', c => {
+                if (size >= 4096) return; // 只留够写日志的一段，不把上游错误页整个读进内存
+                size += c.length;
+                chunks.push(c);
+            });
+            upRes.on('end', () => {
+                upstreamDone = true;
+                const text = Buffer.concat(chunks).toString('utf8');
+                // 失败请求没有可信 usage，不写账本行（否则 requests 会把重试也算成消耗）。
+                console.error(`网关返回 ${upRes.statusCode}：`, text.slice(0, 500));
+                const retryAfter = upRes.headers['retry-after'];
+                if (retryAfter) res.setHeader('Retry-After', String(retryAfter));
+                respondJson(502, {
+                    error: 'AI 网关暂时不可用',
+                    message: upstreamErrorMessage(upRes.statusCode),
+                    upstream_status: upRes.statusCode,
+                    ...(process.env.TAROT_DEBUG === '1' ? { upstream: text.slice(0, 500) } : {})
+                });
+            });
+            upRes.on('error', () => { upstreamDone = true; respondJson(502, { error: 'upstream_aborted' }); });
+            return;
+        }
+
+        const parser = createUpstreamStreamParser(PROVIDER.format);
+        const decoder = new StringDecoder('utf8');
+        const raw = [];
+        let upstreamBytes = 0;
+
+        upRes.on('data', chunk => {
+            upstreamBytes += chunk.length;
+            // 与非流式同一道上限：上游被劫持/异常时可能吐超大内容，超了立刻中止。
+            if (upstreamBytes > MAX_UPSTREAM_BYTES) {
+                failStream(502, { error: '网关响应过大' });
+                abortUpstream();
+                return;
+            }
+            raw.push(chunk);
+            // 正则只能吃字符，边界上的半个中文字符交给 decoder 暂存到下一块。
+            for (const text of parser.push(decoder.write(chunk))) writeDelta(text);
+        });
+
+        upRes.on('end', () => {
+            upstreamDone = true;
+            for (const text of parser.push(decoder.end())) writeDelta(text);
+            const result = parser.finish();
+            for (const text of result.deltas) writeDelta(text);
+
+            // 流内报错（网关在事件里回 {type:'error'}）：已有正文就补一帧错误收尾，
+            // 还没有正文时响应头也没发，仍走 JSON 信封，前端语义与旧路径一致。
+            if (result.apiError) {
+                failStream(502, { error: 'AI 网关暂时不可用', message: '模型服务暂时不可用' });
+                return;
+            }
+
+            let fallback = null;
+            // 一条增量都没解析出来、也没认出任何该格式的事件：说明上游压根没按 SSE 说话
+            // （整段 JSON 直吐，或被中间设备压成一段文本）。降级成一次性整块下发。
+            // 反过来，认出了事件却没有正文（例如流内拒答），绝不能把原始 SSE 文本当解读发给用户。
+            if (!result.sawDelta && !result.recognized) {
+                fallback = recoverStreamText(PROVIDER.format, Buffer.concat(raw).toString('utf8'));
+                if (fallback && fallback.error) {
+                    // 不回声上游错误原文：里面可能带内部地址、堆栈或凭据片段。
+                    failStream(502, { error: 'AI 网关暂时不可用', message: '模型服务暂时不可用' });
+                    return;
+                }
+                if (fallback && fallback.text) writeDelta(fallback.text);
+            }
+            if (!result.sawDelta && !(fallback && fallback.text)) {
+                // 上游 200 却一个字都没给：按空内容报错，前端才会退回本地解读。
+                failStream(502, { error: 'AI 返回了空内容', message: 'AI 返回了空内容', code: 'empty' });
+                return;
+            }
+            if (clientGone || res.destroyed) return;
+
+            const usage = result.usage || (fallback && fallback.usage);
+            if (usage) recordUsage({ usage });
+            const truncated = result.truncated || Boolean(fallback && fallback.truncated);
+            const truncatedReason = result.truncatedReason || (fallback && fallback.truncatedReason) || '';
+            const refusal = result.refusal || Boolean(fallback && fallback.refusal);
+            writeFrame({
+                done: true,
+                truncated,
+                truncatedReason,
+                ...(refusal ? { refusal: true } : {})
+            });
+            if (!res.writableEnded && !res.destroyed) res.end();
+        });
+
+        // 响应头已发出后上游断开：error/aborted/close 都可能触发，failStream 只会生效一次。
+        upRes.on('error', () => { failStream(502, { error: 'upstream_aborted' }); abortUpstream(); });
+        upRes.on('aborted', () => { failStream(502, { error: 'upstream_aborted' }); abortUpstream(); });
+        upRes.on('close', () => {
+            if (!upRes.complete && !upstreamDone) {
+                failStream(502, { error: 'upstream_aborted' });
+                abortUpstream();
+            }
+        });
+        // 长解读的最坏情况要留足：必须大于前端按 max_tokens 算出的预算（7500 token → 300s）。
+        upRes.setTimeout(360000, () => { failStream(504, { error: '网关响应超时' }); abortUpstream(); });
+    });
+    activeUpstreams.add(up);
+    up.on('close', () => activeUpstreams.delete(up));
+    up.on('timeout', () => { failStream(504, { error: '网关响应超时' }); abortUpstream(); });
+    up.on('error', e => {
+        if (upstreamDone || clientGone || shuttingDown) return;
+        console.error('无法连接网关：', e.message);
+        // 响应头已经发出去了就不能再改状态码；但也不能什么都不做——什么都不做
+        // 浏览器会一直挂着这条 SSE 等下去，只能补一帧错误再断开。
+        if (responded) return failStream(502, { error: '无法连接网关' });
+        respondJson(502, {
+            error: '无法连接网关',
+            ...(process.env.TAROT_DEBUG === '1' ? { detail: e.message } : {})
+        });
+    });
+    up.end(bodyText);
+
+    // 客户端中途断开（关页面、取消）：立刻掐上游，别让它继续计费占连接。
+    // req 'close' 在正常请求完成时也会触发，必须用 aborted/writableEnded 区分。
+    const onClientGone = () => {
+        if (res.writableEnded) return;
+        clientGone = true;
+        abortUpstream();
+    };
+    req.on('aborted', onClientGone);
+    req.on('close', () => { if (req.aborted) onClientGone(); });
+    res.on('close', onClientGone);
+    res.on('finish', () => { if (!upstreamDone) abortUpstream(); });
+}
+
 // 转发对话请求到上游模型服务（Responses / OpenAI Chat / Anthropic Messages 三种格式）
 async function handleChat(req, res) {
     if (!API_KEY) return sendJson(res, 503, { error: 'AI 未配置：请设置 TAROT_API_KEY 后重启服务器' });
@@ -705,21 +1147,15 @@ async function handleChat(req, res) {
     let maxTokens = Math.floor(Number(payload.max_output_tokens)) || 4096;
     maxTokens = Math.min(Math.max(maxTokens, 16), 8000);
 
+    // 只有显式 stream:true 才走流式；其余请求沿用缓冲整段的旧路径，行为一字不改。
+    if (payload.stream === true) {
+        return streamChat(req, res, { input: payload.input, maxTokens, reasoning: payload.reasoning });
+    }
+
     const upstreamBody = JSON.stringify(buildUpstreamBody(PROVIDER.format, payload.input, maxTokens, payload.reasoning));
 
     const transport = PROVIDER.protocol === 'http:' ? http : https;
-    const opts = {
-        host: PROVIDER.host,
-        port: PROVIDER.port,
-        path: PROVIDER.path,
-        method: 'POST',
-        ...(PROVIDER.protocol === 'https:' ? { agent: PROVIDER.pinned ? agent : systemAgent } : {}),
-        headers: upstreamHeaders(PROVIDER.format, upstreamBody),
-        // 客户端按输出预算动态放宽超时（7500 token 的凯尔特十字可达 300 秒），
-        // 服务端必须比客户端更宽，否则前端还没超时、网关先被掐断。
-        // 360000 > AI.timeoutFor(7500) = 300000，留 60 秒余量。
-        timeout: 360000
-    };
+    const opts = upstreamRequestOptions(upstreamBody);
 
     // 任何路径（正常、上游中断、客户端中断、超时）都只响应一次；客户端已断开时不再写响应。
     let responded = false;

@@ -1084,34 +1084,31 @@ body {
     box-shadow: 0 15px 40px rgba(0, 0, 0, 0.7);
 }
 
-/* 报告面板本身不能裁剪 sticky 标题行，否则长报告滚动时来源徽标会消失。 */
+/* 报告面板本身不能裁剪吸顶顶栏，否则长报告滚动时返回入口会消失。 */
 #reading-report {
     overflow: visible;
 }
 
+/* 标题行留在文档流里，不再吸顶。
+   以前这里是 sticky + z-index:15，长报告往下滑时它和上面的 .reveal-topbar 一起
+   钉在视口顶部（实测两者合计占去 93px），正文块会被这条横条压住看不清。
+   「是 AI 还是本地解读」的来源徽标与重试按钮已经挪进吸顶的 .reveal-topbar，
+   常驻信息不再依赖这一行，它现在只剩装饰性的「星见启示录」印章。 */
 .report-header {
-    position: sticky;
-    top: 3.1rem;
-    z-index: 15;
+    position: static;
     text-align: center;
     margin-bottom: 1.2rem;
     padding: 8px 0;
     border-radius: 10px;
     background: rgba(10, 8, 22, 0.92);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
 }
 
-/* 报告来源常驻标题行，滚动到正文中部也能看出是 AI 还是本地解读。 */
-.report-source {
-    display: inline-block;
-    margin-left: 8px;
-    padding: 1px 8px;
-    border: 1px solid rgba(223, 183, 60, 0.35);
-    border-radius: 999px;
-    color: var(--gold-light);
-    font-size: 0.75rem;
-    vertical-align: middle;
+/* 报告内的锚点跳转（目录位置链接、行动与复盘、回到顶部）要留出吸顶
+   .reveal-topbar 的高度，否则 scrollIntoView 会把目标标题顶到横条底下。 */
+#reading-report,
+.reading-block,
+.reflection-card {
+    scroll-margin-top: 4.5rem;
 }
 
 /* 截断提示：浅黄底深色字，左侧强调条；.hidden 的 display:none !important 仍优先。 */
@@ -2392,14 +2389,6 @@ summary:focus-visible,
     border-color: rgba(255, 110, 110, 0.7);
     color: #ffb3b3;
     box-shadow: 0 0 12px rgba(255, 110, 110, 0.25);
-}
-
-/* AI 解读失败后的重试入口 */
-.ai-retry {
-    margin-left: 1rem;
-    padding: 0.25rem 0.8rem;
-    font-size: 0.75rem;
-    vertical-align: middle;
 }
 
 /* AI 生成进度与取消：让 60 秒等待可感知、可中断。 */
