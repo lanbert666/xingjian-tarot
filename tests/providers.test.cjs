@@ -103,6 +103,53 @@ function postChat(port, body = CHAT_BODY) {
     });
 }
 
+// 流式上游：按 SSE 逐帧回包，用来验证 stream:true 分支的转发与账本。
+function startStreamMock(frames) {
+    return new Promise(resolve => {
+        const seen = [];
+        const server = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', c => chunks.push(c));
+            req.on('end', () => {
+                const body = Buffer.concat(chunks).toString('utf8');
+                seen.push({ url: req.url, headers: req.headers, body });
+                res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+                for (const frame of frames) res.write(`data: ${JSON.stringify(frame)}\n\n`);
+                res.write('data: [DONE]\n\n');
+                res.end();
+            });
+        });
+        server.listen(0, '127.0.0.1', () => resolve({ server, seen, port: server.address().port }));
+    });
+}
+
+// 收集服务端回给浏览器的 SSE 帧（本项目自定义协议：{text} / {done} / {error}）。
+function postChatStream(port, body = CHAT_BODY) {
+    return new Promise((resolve, reject) => {
+        const req = http.request({
+            host: '127.0.0.1',
+            port,
+            path: '/api/chat',
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }
+        }, res => {
+            const chunks = [];
+            res.on('data', c => chunks.push(c));
+            res.on('end', () => {
+                const raw = Buffer.concat(chunks).toString('utf8');
+                const frames = raw.split(/\n\n/).filter(Boolean)
+                    .map(block => block.replace(/^data:\s*/, ''))
+                    .filter(Boolean)
+                    .map(text => JSON.parse(text));
+                resolve({ status: res.statusCode, headers: res.headers, frames, raw });
+            });
+        });
+        req.on('error', reject);
+        req.write(body);
+        req.end();
+    });
+}
+
 function readUsage(file) {
     try {
         return fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean).map(l => JSON.parse(l));
@@ -616,6 +663,101 @@ test('上游失败不写用量账本，避免把重试算成消耗', async () =>
         const res = await postChat(srv.port);
         assert.equal(res.status, 502);
         assert.deepEqual(readUsage(srv.usageLog), []);
+    } finally {
+        srv.stop();
+        await new Promise(r => mock.server.close(r));
+    }
+});
+
+// 流式分支的账本回归：改造前 requests 里每条记录都在，改造后如果不下发
+// stream_options.include_usage，OpenAI 兼容上游根本不会回 usage，账本会静默断掉
+// （生产实例 2026-12-01 起 usage-log.jsonl 停止增长就是这么造成的）。
+test('openai 流式：必须显式索要 usage，否则账本会断掉', async () => {
+    const mock = await startStreamMock([
+        { choices: [{ delta: { content: '【解读】' } }] },
+        { choices: [{ delta: { content: '\n星币王牌正位。' }, finish_reason: 'stop' }] },
+        { choices: [], usage: { prompt_tokens: 120, completion_tokens: 40, total_tokens: 160 } }
+    ]);
+    const srv = await startServer({
+        TAROT_API_BASE: `http://127.0.0.1:${mock.port}/v1`,
+        TAROT_API_FORMAT: 'openai'
+    });
+    try {
+        const body = JSON.stringify({ ...JSON.parse(CHAT_BODY), stream: true });
+        const res = await postChatStream(srv.port, body);
+
+        assert.equal(res.status, 200);
+        assert.match(String(res.headers['content-type']), /text\/event-stream/);
+
+        const sent = JSON.parse(mock.seen[0].body);
+        assert.equal(sent.stream, true);
+        assert.deepEqual(sent.stream_options, { include_usage: true }, 'openai 流式必须索要 usage');
+
+        const textFrames = res.frames.filter(f => typeof f.text === 'string').map(f => f.text).join('');
+        assert.equal(textFrames, '【解读】\n星币王牌正位。', '增量应逐帧转发');
+        const done = res.frames.find(f => f.done);
+        assert.ok(done, '应有一帧 done 收尾');
+        assert.equal(done.truncated, false);
+
+        const usage = readUsage(srv.usageLog);
+        assert.equal(usage.length, 1, '流式响应必须写一条账本行');
+        assert.equal(usage[0].prompt_tokens, 120);
+        assert.equal(usage[0].completion_tokens, 40);
+        assert.equal(usage[0].total_tokens, 160);
+    } finally {
+        srv.stop();
+        await new Promise(r => mock.server.close(r));
+    }
+});
+
+test('openai 流式：上游被截断时 done 帧带 truncated 标记', async () => {
+    const mock = await startStreamMock([
+        { choices: [{ delta: { content: '【解读】' } }] },
+        { choices: [{ delta: { content: '\n写到一半' }, finish_reason: 'length' }] },
+        { choices: [], usage: { prompt_tokens: 10, completion_tokens: 8 } }
+    ]);
+    const srv = await startServer({
+        TAROT_API_BASE: `http://127.0.0.1:${mock.port}/v1`,
+        TAROT_API_FORMAT: 'openai'
+    });
+    try {
+        const body = JSON.stringify({ ...JSON.parse(CHAT_BODY), stream: true });
+        const res = await postChatStream(srv.port, body);
+        const done = res.frames.find(f => f.done);
+        assert.ok(done);
+        assert.equal(done.truncated, true);
+        assert.equal(done.truncatedReason, 'length');
+    } finally {
+        srv.stop();
+        await new Promise(r => mock.server.close(r));
+    }
+});
+
+test('anthropic 流式：不额外下发 stream_options，usage 仍从事件里取到', async () => {
+    const mock = await startStreamMock([
+        { type: 'message_start', message: { usage: { input_tokens: 88, output_tokens: 0 } } },
+        { type: 'content_block_delta', delta: { type: 'text_delta', text: '【解读】' } },
+        { type: 'content_block_delta', delta: { type: 'text_delta', text: '\n权杖侍从正位。' } },
+        { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 22 } }
+    ]);
+    const srv = await startServer({
+        TAROT_API_BASE: `http://127.0.0.1:${mock.port}/v1`,
+        TAROT_API_FORMAT: 'anthropic'
+    });
+    try {
+        const body = JSON.stringify({ ...JSON.parse(CHAT_BODY), stream: true });
+        const res = await postChatStream(srv.port, body);
+
+        const sent = JSON.parse(mock.seen[0].body);
+        assert.equal(sent.stream_options, undefined, 'anthropic 没有这个字段，不该乱发');
+
+        const textFrames = res.frames.filter(f => typeof f.text === 'string').map(f => f.text).join('');
+        assert.equal(textFrames, '【解读】\n权杖侍从正位。');
+
+        const usage = readUsage(srv.usageLog);
+        assert.equal(usage.length, 1);
+        assert.equal(usage[0].prompt_tokens, 88);
+        assert.equal(usage[0].completion_tokens, 22);
     } finally {
         srv.stop();
         await new Promise(r => mock.server.close(r));

@@ -106,6 +106,161 @@ function countChatRequests(page) {
     return page.requests.filter(item => item.url.endsWith('/api/chat')).length;
 }
 
+// AI 失败态契约（与 app.js 的 classifyAiFailure / showAiFailure 对应）。
+// 改造后失败不再静默回退本地解读：正文整块收起，只留失败面板 +「✨ 重新感应」。
+// 三类提示文案集中在这里，实现改文案时测试只需改一处。
+const AI_FAILURE_TITLE_BUSY = '当前服务器繁忙';
+const AI_FAILURE_TITLE_CONTENT = '这次的解读没能成形';
+const AI_FAILURE_HINT_BUSY = '星见正在为很多人观星，稍等片刻再试一次。';
+const AI_FAILURE_HINT_CONTENT = {
+    refusal: '星见婉拒了这次请求，换个问法或换个牌阵试试。',
+    unformatted: '星见这次的回答没能分段，再抽一次通常会好。',
+    'truncated-short': '回答在长度上限处被截断，没能写成完整解读，可以缩小问题范围后重试。'
+};
+
+// 等失败面板出现。改造后失败路径不再弹 toast 说明原因，
+// 所有失败用例都必须以这个面板作为「失败已发生」的信号。
+async function waitForAiFailure(page, timeout = 20000) {
+    await page.waitFor(
+        `!document.getElementById('ai-failure-panel').classList.contains('hidden')`,
+        timeout
+    );
+}
+
+// 读一帧失败态快照：面板文案、被收起的区块、按钮状态、来源标注、档案。
+async function readAiFailurePanel(page) {
+    return page.eval(`(() => {
+        const panel = document.getElementById('ai-failure-panel');
+        const blocks = document.getElementById('reading-blocks');
+        const save = document.getElementById('btn-save-report');
+        return {
+            panelHidden: panel.classList.contains('hidden'),
+            panelText: panel.textContent,
+            title: document.getElementById('ai-failure-title').textContent.trim(),
+            hint: document.getElementById('ai-failure-hint').textContent.trim(),
+            retryText: document.getElementById('btn-ai-failure-retry').textContent.trim(),
+            retryDisabled: document.getElementById('btn-ai-failure-retry').disabled,
+            blocksHidden: blocks.classList.contains('hidden'),
+            blocksVisible: blocks.offsetParent !== null,
+            blocksText: blocks.textContent,
+            blocksPlaceholder: blocks.textContent.includes('星见正在感应星轨'),
+            navHidden: document.getElementById('report-nav').classList.contains('hidden'),
+            reflectionHidden: document.getElementById('reflection-card').classList.contains('hidden'),
+            chatHidden: document.getElementById('ai-chat-block').classList.contains('hidden'),
+            source: document.getElementById('report-source-footer-text').textContent.trim(),
+            saveDisabled: save.disabled,
+            saveLock: save.dataset.aiLock || '',
+            shareDisabled: document.getElementById('btn-share-report').disabled,
+            history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')
+        };
+    })()`);
+}
+
+// 断言「失败面板 + 收起正文 + 不落档」这套契约。
+// 注意：正文文本仍然留在 DOM 里（showAiFailure 会回填 dataset.localHtml），
+// 所以「没有回退本地解读」的判据是 #reading-blocks 处于 hidden，而不是文本为空。
+// options.kind: 'busy' | 'content'；options.code: 内容类时精确断言对应 hint。
+// options.cooldownSeconds: 仅在 429 冷却窗口内时传入 —— 那时按钮被 startCooldown
+// 换成「冷却中 N 秒」且禁用。默认不传 = 严格断言按钮文案是「✨ 重新感应」，
+// 别为了个别用例普遍放宽，否则文案被改坏也测不出来。
+function assertAiFailurePanel(snapshot, options = {}) {
+    const kind = options.kind || 'busy';
+    const where = options.label ? `${options.label}：` : '';
+    const expectedTitle = kind === 'content' ? AI_FAILURE_TITLE_CONTENT : AI_FAILURE_TITLE_BUSY;
+    assert.equal(snapshot.panelHidden, false, `${where}失败面板应可见`);
+    assert.equal(snapshot.title, expectedTitle, `${where}失败标题应为「${expectedTitle}」`);
+    if (options.cooldownSeconds !== undefined) {
+        // 429 冷却期：按钮禁用并显示倒计时。
+        // 倒计时每 250ms 递减一次，读数可能是 total 或 total-1，所以断言区间而不是精确值；
+        // 关键是上限必须等于传进来的 Retry-After，写死 30 的话这里会直接超界失败。
+        assert.equal(
+            snapshot.retryDisabled,
+            true,
+            `${where}冷却期内「重新感应」按钮应禁用`
+        );
+        const match = /^冷却中 (\d+) 秒$/.exec(snapshot.retryText);
+        assert.ok(
+            match,
+            `${where}冷却期内按钮文案应为「冷却中 N 秒」，实际「${snapshot.retryText}」`
+        );
+        const left = Number(match[1]);
+        assert.ok(
+            left >= 1 && left <= options.cooldownSeconds,
+            `${where}倒计时秒数应来自 Retry-After（≤${options.cooldownSeconds} 秒），实际 ${left}`
+        );
+    } else {
+        assert.equal(snapshot.retryText, '✨ 重新感应', `${where}失败面板应提供「重新感应」按钮`);
+    }
+    if (kind === 'content' && options.code) {
+        assert.equal(
+            snapshot.hint,
+            AI_FAILURE_HINT_CONTENT[options.code],
+            `${where}内容类失败（${options.code}）应给出对应提示`
+        );
+        // 用户明确要求：内容类失败不能被说成「繁忙」。
+        assert.doesNotMatch(snapshot.panelText, /繁忙/, `${where}内容类失败的面板不应出现「繁忙」`);
+    } else {
+        assert.equal(snapshot.hint, AI_FAILURE_HINT_BUSY, `${where}繁忙类失败应给出统一的等待提示`);
+    }
+    assert.equal(snapshot.blocksHidden, true, `${where}失败后不应展示解读正文（不回退本地解读）`);
+    assert.equal(snapshot.blocksPlaceholder, false, `${where}失败后不应残留生成中的占位符`);
+    assert.equal(snapshot.navHidden, true, `${where}失败后正文导航应收起`);
+    assert.equal(snapshot.reflectionHidden, true, `${where}失败后反思卡应收起`);
+    assert.equal(snapshot.source, 'AI 未完成', `${where}来源应标注为「AI 未完成」`);
+    assert.equal(snapshot.shareDisabled, true, `${where}失败后分享按钮应禁用`);
+    // 失败态没有可保存的内容，保存按钮必须留在禁用位。
+    // 注意别断言 dataset.aiLock：那是生成期间的临时锁，finally 会清掉它，
+    // 失败态靠的是 aiFailureActive（app.js:3057 `btnSaveReport.disabled = aiFailureActive`）。
+    assert.equal(snapshot.saveDisabled, true, `${where}失败后保存按钮应禁用`);
+    assert.deepEqual(snapshot.history, [], `${where}失败不应写入任何档案`);
+}
+
+// 本地解读正文的特征句（app.js 的 generatePositionReading / generateSynthesisReading /
+// generateBlessings 各产出一句）。用来证明「失败后用户看不到本地解读正文」。
+const LOCAL_READING_SIGNATURES = [/落在「.+」的位置，关键词是/, /个视角放在同一张星图上/, /【星见的启示灵药】/];
+
+// 读报告区里「实际可见」的文本：跳过 hidden/display:none 的子树。
+// showAiFailure 会把本地正文回填进 DOM 但整块 hidden，所以不能只看 textContent。
+// 注意必须同时收集「元素直接持有的文本节点」：牌位正文是
+// `<p><b>【正位】牌名</b> 落在「位置」的位置…</p>` 这种结构，
+// 只取叶子元素会漏掉后半段文案，断言就被削弱成只检查 <b> 里的牌名。
+async function readVisibleReportText(page) {
+    return page.eval(`(() => {
+        const report = document.getElementById('reading-report');
+        const parts = [];
+        (function walk(node) {
+            if (node !== report && node.offsetParent === null) return;
+            for (const child of node.childNodes) {
+                if (child.nodeType === 3) {
+                    const text = (child.nodeValue || '').trim();
+                    if (text) parts.push(text);
+                } else if (child.nodeType === 1) {
+                    walk(child);
+                }
+            }
+        })(report);
+        return parts.join('\\n');
+    })()`);
+}
+
+// 断言「失败后正文不可见」：本地解读的特征句不能出现在可见文本里。
+async function assertNoLocalReadingVisible(page, label) {
+    const visible = await readVisibleReportText(page);
+    // 反空转守卫：失败面板本身必须被这次遍历读到，否则「可见文本为空」
+    // 会让后面的 doesNotMatch 无条件通过，断言就变成永真了。
+    // 锚点用面板标题而不是按钮文案：429 冷却期内按钮是「冷却中 N 秒」，
+    // 若锚在「重新感应」上，冷却用例会被这条守卫误伤（断言的是别的东西）。
+    assert.match(
+        visible,
+        /当前服务器繁忙|这次的解读没能成形/,
+        `${label}：可见文本遍历应读到失败面板标题，否则下面的断言会空转`
+    );
+    for (const pattern of LOCAL_READING_SIGNATURES) {
+        assert.doesNotMatch(visible, pattern, `${label}：失败后不应展示本地解读正文（命中 ${pattern}）`);
+    }
+    assert.doesNotMatch(visible, /E2E-MOCK-/, `${label}：失败后不应展示 AI 正文`);
+}
+
 // 各牌阵的 position id 顺序（与 features.js 的 SPREADS 一致），牌N 与第 N 个 id 对应。
 const SINGLE_POSITION_IDS = ['insight'];
 const DECISION_POSITION_IDS = ['current', 'optionA', 'optionB'];
@@ -805,21 +960,22 @@ test('复盘持久化：保存行动与 7 天提醒，刷新后仍可读取', { 
     assertClean(page);
 });
 
-test('AI 失败：不再提供重试入口，保留本地解读且不重复归档', { timeout: 50000 }, async t => {
+test('AI 失败：不回退本地解读，显示失败面板且不写档案', { timeout: 50000 }, async t => {
     const page = await newPage(t, { ai: true, failNext: 1 });
     await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'));
     await finishSingleReading(page, 'E2E AI 失败无重试');
-    await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 10000);
-    const state = await page.eval(`(() => ({
-        retryButton: !!document.getElementById('btn-ai-retry'),
-        source: document.getElementById('report-source-footer-text').textContent,
-        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')
-    }))()`);
-    assert.equal(state.retryButton, false, 'AI 重试按钮已彻底移除，失败后不应再出现重试入口');
-    assert.equal(state.source, '本地解读', '失败后应保留本地解读的来源标注');
-    assert.equal(state.history.length, 1, '失败不应新增或重复档案');
-    assert.equal(state.history[0].ai, false, '失败归档应标记为本地解读');
-    assert.equal(mock.state.chatCalls, 1, '失败后不应自动重发请求');
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'busy', label: '502 失败' });
+    await assertNoLocalReadingVisible(page, '502 失败');
+    // 旧的「静默回退本地解读」入口已彻底移除，失败后只保留显式失败面板。
+    assert.equal(
+        await page.eval(`document.getElementById('ai-failure-panel').textContent.includes('已为你保留完整的本地解读')`),
+        false,
+        '失败后不应再声称「已为你保留完整的本地解读」'
+    );
+    // 精确条数以页面侧网络记录为准：mock 的全局计数会被别的用例的悬空请求污染。
+    assert.equal(countChatRequests(page), 1, '失败后不应自动重发请求');
     // 第一次 AI 请求由 mock 固定返回 502，浏览器会为此打印一条资源加载错误。
     assertClean(page, [/Failed to load resource: the server responded with a status of 502/]);
 });
@@ -2700,22 +2856,18 @@ test('AI-06：生成中显示进度与取消，取消后保留本地解读', { t
     assertClean(page);
 });
 
-test('AI-06：AI 超时提示明确并回退本地解读', { timeout: 60000 }, async t => {
+test('AI-06：AI 超时按繁忙类失败处理，不回退本地解读', { timeout: 60000 }, async t => {
     const page = await newPage(t, {
         ai: true,
         delayMs: 5000,
         extraInit: 'window.__XINGJIAN_AI_TIMEOUT_MS = 400;'
     });
     await finishSingleReading(page, 'E2E AI-06 超时');
-    await page.waitFor(() => /超时/.test(document.getElementById('toast').textContent), 15000);
-    const state = await page.eval(`({
-        toast: document.getElementById('toast').textContent,
-        source: document.getElementById('report-source-footer-text').textContent,
-        retryButton: !!document.getElementById('btn-ai-retry')
-    })`);
-    assert.match(state.toast, /AI 回应超时（\d+ 秒）/, '超时提示应包含等待秒数');
-    assert.equal(state.source, '本地解读');
-    assert.equal(state.retryButton, false, '重试入口已移除，超时后不应出现重试按钮');
+    // 超时走的是 code='timeout'，classifyAiFailure 归到繁忙类。
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'busy', label: '超时' });
+    await assertNoLocalReadingVisible(page, '超时');
     const timeoutFocus = await page.eval(`({ id: document.activeElement.id, tag: document.activeElement.tagName })`);
     assert.notEqual(timeoutFocus.tag, 'BODY', '超时后焦点不应掉到 BODY');
     assertClean(page);
@@ -2818,29 +2970,22 @@ test('流式：二择一 3 张逐张出现', { timeout: 60000 }, async t => {
     assertClean(page);
 });
 
-test('流式：网关在第一帧前失败，整份回退本地解读', { timeout: 60000 }, async t => {
+test('流式：网关在第一帧前失败，显示失败面板且不写档案', { timeout: 60000 }, async t => {
     // failNext 的失败发生在 SSE 第一帧之前，mock 与 server.js 一样回的是 JSON 错误信封。
-    // 前端拿到 502 之后必须整份回退，不能留下半截流式正文或占位符。
+    // 前端拿到 502 之后必须进失败态，不能留下半截流式正文或占位符。
     const page = await newPage(t, { ai: true, failNext: 1, streamChunkDelayMs: 220 });
     await finishSingleReading(page, 'E2E 流式 失败回退');
     await waitForAiSettled(page);
+    await waitForAiFailure(page);
 
-    const state = await page.eval(`({
-        source: document.getElementById('report-source-footer-text').textContent,
-        blocksText: document.getElementById('reading-blocks').textContent,
-        toast: document.getElementById('toast').textContent,
-        pending: document.querySelectorAll('#reading-blocks .ai-generating').length,
-        saveDisabled: document.getElementById('btn-save-report').disabled,
-        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')
-    })`);
-    assert.equal(state.source, '本地解读', '流式失败后来源应为本地解读');
-    assert.equal(state.pending, 0, '失败后不应残留占位符');
-    assert.doesNotMatch(state.blocksText, /星见正在感应星轨/, '失败后正文应恢复成本地解读');
-    assert.match(state.toast, /已为你保留完整的本地解读/, '失败后应提示已回退本地解读');
-    assert.equal(state.saveDisabled, false, '失败后保存长图应恢复可用');
-    assert.equal(state.history.length, 1, '失败后应只留一条档案，不该新增记录');
-    assert.equal(state.history[0].ai, false, '回退的档案应标记为未使用 AI');
-    // 首帧前失败走 JSON 错误信封，前端表现为整份回退、没有任何 SSE 正文。
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'busy', label: '流式首帧前失败' });
+    assert.equal(
+        await page.eval(`document.querySelectorAll('#reading-blocks .ai-generating').length`),
+        0,
+        '失败后不应残留占位符'
+    );
+    // 首帧前失败走 JSON 错误信封，前端表现为整份失败、没有任何 SSE 正文。
     // 请求条数以页面网络记录为准（mock 的全局计数可能被别的用例的悬空请求污染）。
     assert.equal(countChatRequests(page), 1, '失败后不应自动重发请求');
     assert.equal(mock.state.lastChatBody.stream, true, '前端确实按流式发起请求');
@@ -3224,18 +3369,35 @@ test('AI-10：追问草稿刷新后恢复且不写入长期存储', { timeout: 6
     assertClean(page);
 });
 
-test('AI-02：429 提示等待秒数并回退本地解读，不提供冷却按钮', { timeout: 60000 }, async t => {
-    const page = await newPage(t, { ai: true, failNext: 1, failStatus: 429, retryAfter: 3 });
+test('AI-02：429 按繁忙类失败处理，提示等待秒数并冷却「重新感应」按钮', { timeout: 60000 }, async t => {
+    // 等待秒数取自响应头 Retry-After，这里显式传 2 以证明取值是动态的
+    // （若前端写死 30，下面的 /请 2 秒后/ 与「冷却中 2 秒」都会失败）。
+    // 冷却是真的定时器，用 2 秒而不是 20 秒，否则这条用例要白等 20 秒。
+    const page = await newPage(t, { ai: true, failNext: 1, failStatus: 429, retryAfter: 2 });
     await finishSingleReading(page, 'E2E AI-02 冷却');
-    await page.waitFor(() => /请求过于频繁/.test(document.getElementById('toast').textContent), 10000);
-    const state = await page.eval(`({
-        toast: document.getElementById('toast').textContent,
-        retryButton: !!document.getElementById('btn-ai-retry'),
-        source: document.getElementById('report-source-footer-text').textContent
-    })`);
-    assert.match(state.toast, /请求过于频繁，请 3 秒后再试/);
-    assert.equal(state.retryButton, false, '重试入口已移除，429 不应再渲染冷却倒计时按钮');
-    assert.equal(state.source, '本地解读');
+    await page.waitFor(() => /请求过于频繁/.test(document.getElementById('toast').textContent), 15000);
+    await waitForAiFailure(page);
+    const state = await page.eval(`({ toast: document.getElementById('toast').textContent })`);
+    assert.match(
+        state.toast,
+        /请求过于频繁，请 2 秒后再点「重新感应」/,
+        '429 提示应带上 Retry-After 的实际秒数并指向「重新感应」'
+    );
+    // 冷却期内：按钮被 startCooldown 换成倒计时并禁用，避免限流期间连点继续打上游。
+    const cooling = await readAiFailurePanel(page);
+    assertAiFailurePanel(cooling, { kind: 'busy', label: '429 冷却期', cooldownSeconds: 2 });
+    await assertNoLocalReadingVisible(page, '429');
+
+    // 冷却结束后：按钮恢复成「✨ 重新感应」并可点。
+    await page.waitFor(
+        `document.getElementById('btn-ai-failure-retry').textContent.trim() === '✨ 重新感应'`,
+        15000
+    );
+    const cooled = await readAiFailurePanel(page);
+    assert.equal(cooled.retryDisabled, false, '冷却结束后「重新感应」按钮应恢复可点');
+    assert.equal(cooled.retryText, '✨ 重新感应', '冷却结束后按钮文案应恢复原文案');
+    assert.equal(cooled.panelHidden, false, '冷却结束后失败面板仍应留在原位等待重试');
+    assert.equal(cooled.retryText !== '冷却中 2 秒', true, '按钮不应停留在倒计时文案上');
     assertClean(page, [/429/]);
 });
 
@@ -3358,12 +3520,11 @@ test('AI-06：超时使用单一 deadline，响应头与响应体分段延迟不
     })()`;
     const page = await newPage(t, { ai: true, delayMs: 1200, extraInit });
     await finishSingleReading(page, 'E2E AI-06 单一超时');
-    await page.waitFor(() => /超时/.test(document.getElementById('toast').textContent), 15000);
-    const state = await page.eval(`({
-        elapsed: performance.now() - window.__aiFetchStart,
-        toast: document.getElementById('toast').textContent
-    })`);
-    assert.match(state.toast, /AI 回应超时（2 秒）/);
+    // 超时不再弹 toast，改为失败面板；deadline 的判据仍是首帧到失败态的耗时。
+    await waitForAiFailure(page, 15000);
+    const state = await page.eval(`({ elapsed: performance.now() - window.__aiFetchStart })`);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'busy', label: '单一 deadline 超时' });
     assert.ok(state.elapsed <= 2300, `总等待不应超过 1.15×limit，实际 ${state.elapsed.toFixed(0)}ms`);
     assertClean(page);
 });
@@ -3498,12 +3659,15 @@ test('R4-A1：凯尔特十字的超时预算随输出预算增长，不再固定
     assertClean(page);
 });
 
-test('R4-A1：网关不可达与模型超时的提示文案可区分', { timeout: 60000 }, async t => {
+test('R4-A1：网关不可达按繁忙类失败处理，不回退本地解读', { timeout: 60000 }, async t => {
     const page = await newPage(t, { ai: true, blockUrls: ['*/api/chat'] });
     await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'), 10000);
     await finishSingleReading(page, 'E2E R4 网关不可达');
-    await page.waitFor(() => /无法连接 AI 网关/.test(document.getElementById('toast').textContent), 15000);
-    assert.equal(await page.eval(`document.getElementById('report-source-footer-text').textContent`), '本地解读');
+    // 请求根本发不出去（fetch 抛 NetworkError），classifyAiFailure 归到繁忙类。
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'busy', label: '网关不可达' });
+    await assertNoLocalReadingVisible(page, '网关不可达');
     assertClean(page, [/ERR_BLOCKED_BY_CLIENT|Failed to load resource/]);
 });
 
@@ -3566,85 +3730,71 @@ test('R4-FR02：每日一抽截断后刷新回看，仍标注「已截断」并�
     assertClean(page);
 });
 
-test('R4-A3：截断且正文过短时回退本地解读，不冒充完整解读', { timeout: 60000 }, async t => {
+test('R4-A3：截断且正文过短归为内容类失败，不冒充完整解读', { timeout: 60000 }, async t => {
     const page = await newPage(t, { ai: true, truncated: true, aiText: '【牌1】\nAI-SHORT 半句' });
     await finishSingleReading(page, 'E2E R4 短截断');
-    await page.waitFor(() => /截断/.test(document.getElementById('toast').textContent), 10000);
-    const state = await page.eval(`({
-        source: document.getElementById('report-source-footer-text').textContent,
-        noticeHidden: document.getElementById('report-truncated-notice').classList.contains('hidden'),
-        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0]
-    })`);
-    assert.equal(state.source, '本地解读');
-    assert.equal(state.noticeHidden, true, '回退后不应残留截断提示');
-    assert.equal(state.history.ai, false, '半句不能以 AI 解读存档');
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'content', code: 'truncated-short', label: '截断且过短' });
+    assert.equal(
+        await page.eval(`document.getElementById('report-truncated-notice').classList.contains('hidden')`),
+        true,
+        '失败态下不应残留截断提示条'
+    );
     assertClean(page);
 });
 
-test('R4-A4：结构化拒答回退本地解读并明确提示', { timeout: 60000 }, async t => {
+test('R4-A4：结构化拒答归为内容类失败并给出对应提示', { timeout: 60000 }, async t => {
     const page = await newPage(t, { ai: true, refusal: true });
     await finishSingleReading(page, 'E2E R4 结构化拒答');
-    await page.waitFor(() => /模型拒绝/.test(document.getElementById('toast').textContent), 10000);
-    assert.equal(await page.eval(`document.getElementById('report-source-footer-text').textContent`), '本地解读');
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'content', code: 'refusal', label: '结构化拒答' });
     assertClean(page);
 });
 
 test('R4-A4：无分段标记的短文本按拒答处理，不写入解读', { timeout: 60000 }, async t => {
     const page = await newPage(t, { ai: true, aiText: '抱歉，我无法协助这个请求。' });
     await finishSingleReading(page, 'E2E R4 纯文本拒答');
-    await page.waitFor(() => /模型拒绝/.test(document.getElementById('toast').textContent), 10000);
-    const history = await page.eval(`JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0]`);
-    assert.equal(history.ai, false);
-    assert.doesNotMatch(history.sections.synthesis || '', /抱歉，我无法协助/);
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'content', code: 'refusal', label: '短纯文本' });
+    assert.doesNotMatch(snapshot.blocksText || '', /抱歉，我无法协助/);
     assertClean(page);
 });
 
-test('R4-FR03：无分段的长纯文本按「未按格式返回」回退，不标 AI 解读', { timeout: 60000 }, async t => {
+test('R4-FR03：无分段的长纯文本按「没成形」处理，不标 AI 解读', { timeout: 60000 }, async t => {
     const plain = '这是一段没有分段标记的长文本。'.repeat(12);
     const page = await newPage(t, { ai: true, aiText: plain });
     await finishSingleReading(page, 'E2E R4 无分段长文');
-    await page.waitFor(() => /未按分段格式返回/.test(document.getElementById('toast').textContent), 10000);
-    const state = await page.eval(`({
-        source: document.getElementById('report-source-footer-text').textContent,
-        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0],
-        text: document.getElementById('reading-synthesis-text').textContent
-    })`);
-    assert.equal(state.source, '本地解读', '无分段长文本不能标成 AI 解读');
-    assert.equal(state.history.ai, false, '无分段长文本不能以 AI 解读存档');
-    assert.doesNotMatch(state.history.sections.synthesis || '', /没有分段标记/);
-    assert.doesNotMatch(state.text, /没有分段标记/);
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'content', code: 'unformatted', label: '无分段长文' });
+    assert.doesNotMatch(snapshot.blocksText || '', /没有分段标记/);
     assertClean(page);
 });
 
-test('R4-FR03：无分段且被截断的长文本优先提示「截断」', { timeout: 60000 }, async t => {
+test('R4-FR03：无分段且被截断的长文本提示「截断」而非格式问题', { timeout: 60000 }, async t => {
     const plain = '这是一段没有分段标记的长文本。'.repeat(12);
     const page = await newPage(t, { ai: true, truncated: true, truncatedReason: 'length', aiText: plain });
     await finishSingleReading(page, 'E2E R4 截断无分段');
-    await page.waitFor(() => /截断/.test(document.getElementById('toast').textContent), 10000);
-    const state = await page.eval(`({
-        toast: document.getElementById('toast').textContent,
-        source: document.getElementById('report-source-footer-text').textContent,
-        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')[0]
-    })`);
-    assert.match(state.toast, /截断/, '被截断时应优先说明截断');
-    assert.doesNotMatch(state.toast, /未按分段格式返回/, '不能把截断误报成格式问题');
-    assert.equal(state.source, '本地解读');
-    assert.equal(state.history.ai, false);
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    assertAiFailurePanel(snapshot, { kind: 'content', code: 'truncated-short', label: '截断无分段' });
+    assert.doesNotMatch(snapshot.hint, /没能分段/, '截断优先，不能误报成格式问题');
     assertClean(page);
 });
 
-test('R4-A5：401 时徽标变为认证失败，报告回退本地解读', { timeout: 90000 }, async t => {
+test('R4-A5：401 时徽标变为认证失败，报告进入失败态', { timeout: 90000 }, async t => {
     const page = await newPage(t, { ai: true, failNext: 1, failStatus: 401 });
     await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'), 10000);
     await finishSingleReading(page, 'E2E R4 认证失败');
     await page.waitFor(() => /认证失败/.test(document.getElementById('ai-status-badge').textContent), 10000);
     assert.match(await page.eval(`document.getElementById('ai-status-badge').textContent`), /🔴 AI 认证失败/);
-    const state = await page.eval(`({
-        retryButton: !!document.getElementById('btn-ai-retry'),
-        source: document.getElementById('report-source-footer-text').textContent
-    })`);
-    assert.equal(state.retryButton, false, '重试入口已移除，401 后不应出现重试按钮');
-    assert.equal(state.source, '本地解读', '401 后报告应回退到本地解读');
+    await waitForAiFailure(page);
+    const snapshot = await readAiFailurePanel(page);
+    // 401 既不是内容类错误码、也不匹配网络/5xx 特征，classifyAiFailure 兜底归到繁忙类。
+    assertAiFailurePanel(snapshot, { kind: 'busy', label: '401 认证失败' });
     assertClean(page, [/401/]);
 });
 
@@ -4332,4 +4482,333 @@ test('R5-X3：导入 JSON 中的 HTML 标签在档案列表不执行、只作为
     assert.ok(state.text.includes('<img'), '导入内容应以文本形式展示');
     assert.ok(state.html.includes('&lt;img'), '导入内容写入 HTML 时应转义');
     assertClean(page);
+});
+
+// ---------------------------------------------------------------------------
+// AI 失败：繁忙类 / 内容类 / 今日一抽不被锁死 / 重新感应
+// 约束（用户明确要求）：AI 模式下失败不再静默回退本地解读；
+// 繁忙类与内容类给不同提示；失败不写档案，尤其今日一抽不能被锁死一整天。
+// 失败态读取/断言用的辅助函数与常量定义在文件头部（readAiFailurePanel /
+// assertAiFailurePanel / assertNoLocalReadingVisible），这里直接复用。
+// ---------------------------------------------------------------------------
+
+// 繁忙类失败 × 牌阵：每个牌阵都要给「当前服务器繁忙」而不是悄悄换成本地解读。
+// 牌阵不同只影响首节数量；失败态的面板、来源标注、按钮状态必须一致。
+for (const spreadCase of [
+    {
+        name: '今日一抽',
+        key: 'daily',
+        async enter(page) {
+            await page.click('#btn-daily');
+            await waitForCardReady(page);
+            await page.click('#reveal-cards-display .tarot-card-3d');
+        }
+    },
+    {
+        name: '凯尔特十字',
+        key: 'celtic',
+        async enter(page) {
+            await startDraw(page, { question: 'E2E 失败 凯尔特十字', spread: 'celtic' });
+            await autoDrawAndReveal(page, 10);
+        }
+    }
+]) {
+    test(`AI 失败（繁忙类）· ${spreadCase.name}：显示「当前服务器繁忙」，不回退本地解读也不写档案`, { timeout: 120000 }, async t => {
+        const page = await newPage(t, { ai: true, failNext: 1 });
+        await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'), 15000);
+        await spreadCase.enter(page);
+        await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 20000);
+        await waitForAiFailure(page);
+
+        const snapshot = await readAiFailurePanel(page);
+        assertAiFailurePanel(snapshot, { kind: 'busy', label: `${spreadCase.name} 繁忙类` });
+        // 面板必须可见地挂在报告区里，而不是只在 DOM 中。
+        assert.equal(
+            await page.eval(`document.getElementById('ai-failure-panel').offsetParent !== null`),
+            true,
+            `${spreadCase.name}：失败面板应实际可见`
+        );
+        assert.equal(snapshot.chatHidden, true, `${spreadCase.name}：失败后追问区应收起`);
+        await assertNoLocalReadingVisible(page, `${spreadCase.name} 繁忙类`);
+        // 档案为空 = 今日一抽不会因为一次失败被记成「已揭示」而锁死一整天。
+        assert.equal(
+            await page.eval(`JSON.parse(localStorage.getItem('xingjian_history') || '[]').length`),
+            0,
+            `${spreadCase.name}：失败后 localStorage 档案条数应为 0`
+        );
+        assertClean(page, [/502/]);
+    });
+}
+
+// 内容类失败 × 三种 code：标题是「这次的解读没能成形」，且整个面板文案不含「繁忙」。
+// 这三种失败的判别依据分别是：结构化拒答（refusal）、无分段长文本（unformatted）、
+// 无分段且被截断的长文本（truncated-short）。
+for (const contentCase of [
+    {
+        code: 'refusal',
+        name: '结构化拒答',
+        options: { refusal: true }
+    },
+    {
+        code: 'unformatted',
+        name: '无分段长文本',
+        options: { aiText: '这是一段没有分段标记的长文本。'.repeat(12) }
+    },
+    {
+        code: 'truncated-short',
+        name: '无分段且被截断',
+        options: { truncated: true, truncatedReason: 'length', aiText: '这是一段没有分段标记的长文本。'.repeat(12) }
+    }
+]) {
+    test(`AI 失败（内容类）· ${contentCase.name}：显示「这次的解读没能成形」且不提「繁忙」`, { timeout: 60000 }, async t => {
+        const page = await newPage(t, Object.assign({ ai: true }, contentCase.options));
+        await finishSingleReading(page, `E2E 内容类 ${contentCase.name}`);
+        await waitForAiFailure(page);
+
+        const snapshot = await readAiFailurePanel(page);
+        assertAiFailurePanel(snapshot, {
+            kind: 'content',
+            code: contentCase.code,
+            label: `内容类 ${contentCase.name}`
+        });
+        // 用户明确强调：内容类失败不能被说成「繁忙」。
+        assert.doesNotMatch(snapshot.title, /繁忙/, `${contentCase.name}：标题不应出现「繁忙」`);
+        assert.doesNotMatch(snapshot.hint, /繁忙/, `${contentCase.name}：提示不应出现「繁忙」`);
+        await assertNoLocalReadingVisible(page, `内容类 ${contentCase.name}`);
+        assertClean(page);
+    });
+}
+
+test('AI 失败 · 今日一抽不被锁死：不写档案、入口仍可揭示、再点会重新请求 AI', { timeout: 60000 }, async t => {
+    const page = await newPage(t, { ai: true, failNext: 1 });
+    await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'), 15000);
+
+    // 1) 首次揭示：AI 失败。
+    await page.click('#btn-daily');
+    await waitForCardReady(page);
+    await page.click('#reveal-cards-display .tarot-card-3d');
+    await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 20000);
+    await waitForAiFailure(page);
+
+    const failed = await readAiFailurePanel(page);
+    assertAiFailurePanel(failed, { kind: 'busy', label: '今日一抽失败' });
+    assert.deepEqual(
+        await page.eval(`JSON.parse(localStorage.getItem('xingjian_history') || '[]')`),
+        [],
+        '今日一抽失败不应写档案（否则 dailyRevealedToday 会误判为已揭示）'
+    );
+    const afterFail = countChatRequests(page);
+    assert.equal(afterFail, 1, '首次揭示应只请求一次 AI');
+
+    // 2) 返回首页：入口不能变成「回看今日牌 →」——那等于把今天锁死。
+    await page.click('#btn-reveal-back');
+    await page.waitFor(() => document.getElementById('step-listen').classList.contains('active'), 10000);
+    const entryText = await page.eval(`document.getElementById('btn-daily-entry').textContent.trim()`);
+    assert.equal(entryText, '揭示今日牌 →', '失败后入口应仍停在「揭示今日牌 →」，不能变成「回看」');
+    assert.doesNotMatch(entryText, /回看今日牌/, '失败不应让今日一抽进入「已揭示」状态');
+
+    // 3) 再点一次：必须重新抽/揭示并再次请求 AI，而不是直接展示本地解读或什么都不做。
+    await page.click('#btn-daily-entry');
+    await waitForCardReady(page);
+    await page.click('#reveal-cards-display .tarot-card-3d');
+    await page.waitFor(() => !document.getElementById('reading-report').classList.contains('hidden'), 20000);
+    await page.waitFor(() => !document.getElementById('ai-chat-block').classList.contains('hidden'), 20000);
+    assert.ok(
+        countChatRequests(page) > afterFail,
+        `再次揭示应重新请求 AI（之前 ${afterFail} 次，现在 ${countChatRequests(page)} 次）`
+    );
+    // 这次 AI 成功了，档案才应该出现，且标记为 AI 解读。
+    const saved = await page.eval(`JSON.parse(localStorage.getItem('xingjian_history') || '[]')`);
+    assert.equal(saved.length, 1, '成功后才落一条档案');
+    assert.equal(saved[0].spreadId, 'daily');
+    assert.equal(saved[0].ai, true);
+    assert.match(await page.eval(`document.getElementById('reading-synthesis-text').textContent`), /E2E-MOCK-SYNTHESIS/);
+    assertClean(page, [/502/]);
+});
+
+test('AI 失败 · 重新感应：点「✨ 重新感应」后恢复 AI 解读、隐藏失败面板、解锁导出', { timeout: 60000 }, async t => {
+    const page = await newPage(t, { ai: true, failNext: 1 });
+    await page.waitFor(() => document.getElementById('ai-status-badge').classList.contains('online'), 15000);
+    await finishSingleReading(page, 'E2E 重新感应');
+
+    await waitForAiFailure(page);
+    const failed = await readAiFailurePanel(page);
+    assertAiFailurePanel(failed, { kind: 'busy', label: '重新感应前' });
+    assert.equal(
+        await page.eval(`document.getElementById('btn-ai-failure-retry').textContent.trim()`),
+        '✨ 重新感应',
+        '按钮文案应为「✨ 重新感应」'
+    );
+    const before = countChatRequests(page);
+
+    // 点重新感应：不重新抽牌，只重新请求 AI。
+    await page.click('#btn-ai-failure-retry');
+    await page.waitFor(() => document.getElementById('ai-failure-panel').classList.contains('hidden'), 20000);
+    await waitForAiSettled(page);
+
+    const recovered = await page.eval(`(() => {
+        const save = document.getElementById('btn-save-report');
+        return {
+            panelHidden: document.getElementById('ai-failure-panel').classList.contains('hidden'),
+            blocksHidden: document.getElementById('reading-blocks').classList.contains('hidden'),
+            blocksVisible: document.getElementById('reading-blocks').offsetParent !== null,
+            navHidden: document.getElementById('report-nav').classList.contains('hidden'),
+            reflectionHidden: document.getElementById('reflection-card').classList.contains('hidden'),
+            chatHidden: document.getElementById('ai-chat-block').classList.contains('hidden'),
+            source: document.getElementById('report-source-footer-text').textContent.trim(),
+            saveDisabled: save.disabled,
+            saveLock: save.dataset.aiLock || '',
+            shareDisabled: document.getElementById('btn-share-report').disabled,
+            synthesis: document.getElementById('reading-synthesis-text').textContent,
+            blessing: document.getElementById('reading-blessing-text').textContent,
+            history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')
+        };
+    })()`);
+    assert.equal(recovered.panelHidden, true, '重新感应成功后失败面板应隐藏');
+    assert.equal(recovered.blocksHidden, false, '重新感应成功后正文应恢复');
+    assert.equal(recovered.blocksVisible, true, '恢复的正文应实际可见');
+    assert.equal(recovered.navHidden, false, '重新感应成功后正文导航应恢复');
+    assert.equal(recovered.reflectionHidden, false, '重新感应成功后反思卡应恢复');
+    assert.equal(recovered.chatHidden, false, '重新感应成功后追问区应恢复');
+    assert.equal(recovered.source, 'AI 解读', '成功拿到 AI 解读后来源应标为「AI 解读」');
+    assert.equal(recovered.saveDisabled, false, '重新感应成功后保存按钮应恢复可用');
+    assert.equal(recovered.saveLock, '', '保存按钮的 AI 锁定标记应被清除');
+    assert.equal(recovered.shareDisabled, false, '重新感应成功后分享按钮应恢复可用');
+    assert.match(recovered.synthesis, /E2E-MOCK-SYNTHESIS/, '正文应是新的 AI 解读');
+    assert.match(recovered.blessing, /E2E-MOCK-BLESSING/);
+    assert.equal(recovered.history.length, 1, '成功后应落一条档案');
+    assert.equal(recovered.history[0].ai, true, '成功落档应标记为 AI 解读');
+    assert.equal(countChatRequests(page), before + 1, '重新感应应且只应再发一次 /api/chat');
+    assertClean(page, [/502/]);
+});
+
+test('AI 失败 · 重新感应窗口期内保存行动不落档：给出提示且档案仍为空', { timeout: 60000 }, async t => {
+    // 覆盖 t8 加固的第三条守卫（app.js:3628）：点了「重新感应」之后、AI 还没回话的
+    // 这段时间里 aiFailureActive 已复位，但正文只是本地模板占位符。此时若允许落档，
+    // 存下的是一条 ai:false 的本地解读；重试再失败的话，今日一抽会被这条档案判成
+    // 「今天已经抽过」而锁死一整天。所以生成中一律不落档，并给用户一句提示。
+    //
+    // delayMs 只作用于成功请求（harness 在 failNext 分支之后才 await delayMs），
+    // 所以首次失败立刻返回、重试请求被拖慢，正好制造出所需的窗口期。
+    const page = await newPage(t, { ai: true, failNext: 1, delayMs: 4000 });
+    await finishSingleReading(page, 'E2E 重新感应窗口期');
+    await waitForAiFailure(page);
+    const failed = await readAiFailurePanel(page);
+    assert.deepEqual(failed.history, [], '首次失败不应落档');
+
+    await page.click('#btn-ai-failure-retry');
+    // 占位符出现 = 重试已发出、结果还没回来。同时断言失败面板已收起，
+    // 证明此刻走的是「非失败态 + 生成中」这条路径，而不是被 aiFailureActive 提前拦下。
+    await page.waitFor(
+        () => document.querySelectorAll('#reading-blocks .ai-generating').length > 0,
+        10000
+    );
+    const inWindow = await page.eval(`({
+        panelHidden: document.getElementById('ai-failure-panel').classList.contains('hidden'),
+        reflectionHidden: document.getElementById('reflection-card').classList.contains('hidden')
+    })`);
+    assert.equal(inWindow.panelHidden, true, '重新感应进行中失败面板应已收起');
+    assert.equal(inWindow.reflectionHidden, false, '重新感应进行中反思卡应恢复可见，才构成真实覆盖缺口');
+
+    // 窗口期内点「保存行动与复盘」。
+    await page.click('#btn-save-reflection');
+    const duringRetry = await page.eval(`({
+        toast: document.getElementById('toast').textContent,
+        history: JSON.parse(localStorage.getItem('xingjian_history') || '[]')
+    })`);
+    assert.match(
+        duringRetry.toast,
+        /星见还在重新感应/,
+        '重新感应进行中点保存应提示等待解读完成，而不是静默吞掉'
+    );
+    assert.deepEqual(duringRetry.history, [], '重新感应进行中保存行动不应写档案');
+
+    // 重试成功后照常落一条 AI 档案，说明上面拦的只是「生成中」这一窗口，不是永久失效。
+    await waitForAiSettled(page);
+    const settled = await readAiFailurePanel(page);
+    assert.equal(settled.history.length, 1, '重试成功后应正常落一条档案');
+    assert.equal(settled.history[0].ai, true, '重试成功落档应标记为 AI 解读');
+    assert.match(settled.history[0].sections.synthesis, /E2E-MOCK-SYNTHESIS/);
+    assertClean(page, [/502/]);
+});
+
+test('AI 失败 · 重新感应窗口期内点质量反馈不落档：给出提示且不标记已选', { timeout: 60000 }, async t => {
+    // 与上一条同构：feedback 按钮（app.js:3670-3692）在 .ai-generating 期间也必须拦住。
+    // 这条守卫是另一处代码，不能靠 #btn-save-reflection 的用例覆盖 —— 它同样会走
+    // `saveHistory(lastReadingSections, false)` 把本地模板存成一条 ai:false 档案。
+    //
+    // 反馈按钮的 aria-pressed 是「这次反馈有没有被采纳」的可见信号：
+    // 成功路径经 syncReflectionControls(saved) 把它设成 'true'（app.js:3501-3505），
+    // 而守卫路径直接 return，永远不会碰它。所以它停在与初始一致的 'true' 之外，
+    // 就是「没有采纳」的独立证据，不依赖 toast 文案。
+    const page = await newPage(t, { ai: true, failNext: 1, delayMs: 4000 });
+    await finishSingleReading(page, 'E2E 重新感应反馈窗口期');
+    await waitForAiFailure(page);
+    const failed = await readAiFailurePanel(page);
+    assert.deepEqual(failed.history, [], '首次失败不应落档');
+
+    await page.click('#btn-ai-failure-retry');
+    await page.waitFor(
+        () => document.querySelectorAll('#reading-blocks .ai-generating').length > 0,
+        10000
+    );
+
+    // 防永真守卫：若反馈按钮不可点或反思卡还收着，下面的点击根本走不到守卫，
+    // 用例就成了空转（比如将来 clearAiFailure 漏恢复反思卡时也会「通过」）。
+    const beforeClick = await page.eval(`(() => {
+        const button = document.querySelector('.quality-feedback [data-feedback="helpful"]');
+        return {
+            panelHidden: document.getElementById('ai-failure-panel').classList.contains('hidden'),
+            reflectionHidden: document.getElementById('reflection-card').classList.contains('hidden'),
+            buttonDisabled: button.disabled,
+            buttonVisible: button.offsetParent !== null,
+            pressed: button.getAttribute('aria-pressed')
+        };
+    })()`);
+    assert.equal(beforeClick.panelHidden, true, '重新感应进行中失败面板应已收起');
+    assert.equal(beforeClick.reflectionHidden, false, '重新感应进行中反思卡应可见，否则缺口不存在、用例会空转');
+    assert.equal(beforeClick.buttonDisabled, false, '重新感应进行中反馈按钮应可点，否则用例会空转');
+    assert.equal(beforeClick.buttonVisible, true, '重新感应进行中反馈按钮应实际可见');
+    assert.equal(beforeClick.pressed, 'false', '点击前反馈按钮不应处于已选状态');
+
+    // 窗口期内点「有帮助」。
+    await page.click('.quality-feedback [data-feedback="helpful"]');
+    const duringRetry = await page.eval(`(() => {
+        const button = document.querySelector('.quality-feedback [data-feedback="helpful"]');
+        return {
+            toast: document.getElementById('toast').textContent,
+            history: JSON.parse(localStorage.getItem('xingjian_history') || '[]'),
+            pressed: button.getAttribute('aria-pressed'),
+            active: button.classList.contains('active')
+        };
+    })()`);
+    assert.match(
+        duringRetry.toast,
+        /星见还在重新感应/,
+        '重新感应进行中点反馈应提示等待解读完成，而不是静默吞掉'
+    );
+    assert.deepEqual(duringRetry.history, [], '重新感应进行中记录反馈不应写档案');
+    assert.notEqual(duringRetry.pressed, 'true', '重新感应进行中反馈不应被标记为已采纳');
+    assert.equal(duringRetry.active, false, '重新感应进行中反馈按钮不应进入 active 态');
+
+    // 重试成功后再点一次，必须正常落档并把按钮标成已选 —— 证明拦的只是生成中窗口。
+    await waitForAiSettled(page);
+    const settled = await readAiFailurePanel(page);
+    assert.equal(settled.history.length, 1, '重试成功后应正常落一条档案');
+    assert.equal(settled.history[0].ai, true, '重试成功落档应标记为 AI 解读');
+
+    await page.click('.quality-feedback [data-feedback="helpful"]');
+    const afterRetry = await page.eval(`(() => {
+        const button = document.querySelector('.quality-feedback [data-feedback="helpful"]');
+        return {
+            toast: document.getElementById('toast').textContent,
+            history: JSON.parse(localStorage.getItem('xingjian_history') || '[]'),
+            pressed: button.getAttribute('aria-pressed')
+        };
+    })()`);
+    assert.equal(afterRetry.history.length, 1, '反馈不应新增档案，只更新既有那条');
+    assert.equal(afterRetry.history[0].feedback, 'helpful', '重试成功后点反馈应真的写进档案');
+    assert.equal(afterRetry.pressed, 'true', '重试成功后反馈按钮应被标记为已选');
+    assert.match(afterRetry.toast, /这次解读对你有帮助/, '重试成功后点反馈应给出成功提示');
+    assertClean(page, [/502/]);
 });

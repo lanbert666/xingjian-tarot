@@ -1123,6 +1123,39 @@ body {
     line-height: 1.6;
 }
 
+/* AI 未能给出解读：正文整块收起，只剩这块提示与「重新感应」。
+   用虚线金框区别于 .report-notice（那是「解读已生成但有缺口」的提示），
+   让用户一眼看出这次没有可读的正文。 */
+.ai-failure-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.75rem;
+    margin: 0.75rem 0 1.5rem;
+    padding: 1.5rem 1.25rem;
+    border: 1px dashed rgba(223, 183, 60, 0.35);
+    border-radius: 12px;
+    background: rgba(0, 0, 0, 0.22);
+    text-align: center;
+}
+.ai-failure-title {
+    margin: 0;
+    color: var(--gold-light);
+    font-family: var(--font-serif);
+    font-size: 1.05rem;
+    line-height: 1.5;
+}
+.ai-failure-hint {
+    margin: 0;
+    max-width: 32rem;
+    color: var(--text-muted);
+    font-size: 0.88rem;
+    line-height: 1.7;
+}
+.ai-failure-panel .mystic-btn {
+    margin-top: 0.25rem;
+}
+
 /* 长报告导航：位置目录、复盘直达与回到顶部 */
 .report-nav {
     display: flex;

@@ -238,6 +238,9 @@ document.addEventListener('DOMContentLoaded', () => {
     // 当前这份解读是否因长度上限被截断：随档案落盘，回看/分享时才能恢复标记。
     let readingTruncated = false;
     let readingTruncatedReason = '';
+    // AI 模式下失败不再静默回退本地解读：进入失败态后正文整块收起，只留失败面板和「重新感应」。
+    // 这个标记同时管住三件事：保存/分享按钮禁用、返回抽牌时不落档、重试成功后恢复原区块。
+    let aiFailureActive = false;
     let drawnCount = 0;
     let isShuffling = false;
     let shuffleToken = 0; // 使过期的洗牌定时器无法在新一轮抽牌中解锁按钮
@@ -286,6 +289,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const reportPartialNotice = document.getElementById('report-partial-notice');
     const questionCounterAnnounce = document.getElementById('question-counter-announce');
     const aiChatCounterAnnounce = document.getElementById('ai-chat-counter-announce');
+    // AI 失败面板：正文整块收起，只留这句提示和「重新感应」入口。
+    const aiFailurePanel = document.getElementById('ai-failure-panel');
+    const aiFailureTitle = document.getElementById('ai-failure-title');
+    const aiFailureHint = document.getElementById('ai-failure-hint');
+    const btnAiFailureRetry = document.getElementById('btn-ai-failure-retry');
+    // 失败面板要收起的三块：导航、复盘、追问。正文块用 readingBlocksContainer。
+    const reportNav = document.getElementById('report-nav');
+    const reflectionCard = document.getElementById('reflection-card');
+    const btnShareReport = document.getElementById('btn-share-report');
 
     // 来源标注只在报告末尾出现一次（顶栏那个徽标已移除，只留返回首页）。
     function setReportSource(label) {
@@ -305,6 +317,96 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         reportPartialNotice.textContent = `本次解读有 ${names.length} 段（${names.join('、')}）未能取回，已用本地解读补全。`;
         reportPartialNotice.classList.remove('hidden');
+    }
+
+    // AI 模式下失败不再静默回退：先分清是「服务器忙」还是「内容没能成形」，
+    // 两类的责任方不同（等一等 vs 换个问法），把内容类说成「服务器繁忙」会误导用户。
+    const AI_FAILURE_BUSY = {
+        title: '当前服务器繁忙',
+        hint: '星见正在为很多人观星，稍等片刻再试一次。'
+    };
+    const AI_FAILURE_CONTENT_HINTS = {
+        refusal: '星见婉拒了这次请求，换个问法或换个牌阵试试。',
+        unformatted: '星见这次的回答没能分段，再抽一次通常会好。',
+        'truncated-short': '回答在长度上限处被截断，没能写成完整解读，可以缩小问题范围后重试。'
+    };
+
+    function classifyAiFailure(err) {
+        const code = err && err.code ? String(err.code) : '';
+        const message = String((err && err.message) || '');
+        // 内容类必须先判：流式错误帧会同时带上 status=502，若先按状态码判断，
+        // 「模型拒答」会被误报成「服务器繁忙」。
+        if (code && Object.prototype.hasOwnProperty.call(AI_FAILURE_CONTENT_HINTS, code)) {
+            return {
+                kind: 'content-issue',
+                title: '这次的解读没能成形',
+                hint: AI_FAILURE_CONTENT_HINTS[code]
+            };
+        }
+        const status = Number(err && (err.status !== undefined ? err.status : err.upstreamStatus)) || 0;
+        const upstream = Number(err && err.upstreamStatus) || 0;
+        const isBusy = code === 'timeout'
+            || code === 'empty'
+            || status === 429 || upstream === 429
+            || (status >= 500 && status <= 599) || (upstream >= 500 && upstream <= 599)
+            || /无法连接|Failed to fetch|NetworkError/i.test(message)
+            || /AI 流式响应中断/.test(message);
+        if (isBusy) return { kind: 'server-busy', title: AI_FAILURE_BUSY.title, hint: AI_FAILURE_BUSY.hint };
+        // 判不出来的按「服务器繁忙」处理：这类多半是网关/网络层的临时故障，
+        // 让用户直接再点一次「重新感应」比解释一个他无法处理的错误码更有用。
+        return { kind: 'server-busy', title: AI_FAILURE_BUSY.title, hint: AI_FAILURE_BUSY.hint };
+    }
+
+    // 进入失败态：正文整块收起（本地解读不再当作本次结果呈现），只留提示与「重新感应」。
+    // 本地解读仍留在 DOM 里：重新感应要拿它当兜底底稿，回填缺失节时不能是空的。
+    function showAiFailure(err) {
+        const info = classifyAiFailure(err);
+        aiFailureActive = true;
+        if (aiFailureTitle) aiFailureTitle.textContent = info.title;
+        if (aiFailureHint) aiFailureHint.textContent = info.hint;
+        if (aiFailurePanel) aiFailurePanel.classList.remove('hidden');
+        getReadingTextElements().forEach(el => {
+            if (!el) return;
+            el.classList.remove('ai-generating');
+            // 流式中途失败会留下半截 AI 文本，先还原成本地底稿再收起，别让重试抓错底稿。
+            if (el.dataset.localHtml !== undefined) el.innerHTML = el.dataset.localHtml;
+        });
+        if (reportNav) reportNav.classList.add('hidden');
+        readingBlocksContainer.classList.add('hidden');
+        if (reflectionCard) reflectionCard.classList.add('hidden');
+        aiChatBlock.classList.add('hidden');
+        if (reportTruncatedNotice) reportTruncatedNotice.classList.add('hidden');
+        setPartialNotice([]);
+        readingTruncated = false;
+        readingTruncatedReason = '';
+        setReportSource('AI 未完成');
+        // 正文换了（本地底稿重新可见又整块收起），分享卡片的旧缓存必须作废。
+        refreshShareImageAfterReadingChange();
+        if (btnShareReport) btnShareReport.disabled = true;
+        btnSaveReport.dataset.aiLock = '1';
+        btnSaveReport.disabled = true;
+        // 焦点原本可能落在被收起的正文/追问里，隐藏后会把焦点丢给 BODY；
+        // 这时把焦点交给「重新感应」，键盘用户才不会失去位置。
+        const active = document.activeElement;
+        const focusLost = !active || active === document.body
+            || readingBlocksContainer.contains(active)
+            || (reflectionCard && reflectionCard.contains(active))
+            || aiChatBlock.contains(active)
+            || (reportNav && reportNav.contains(active));
+        if (focusLost && btnAiFailureRetry) btnAiFailureRetry.focus({ preventScroll: true });
+    }
+
+    // 退出失败态：区块与按钮恢复到「有解读可看」的样子。
+    // 追问块统一交给 showAiChatBlock 打开，这里不负责——否则失败重试的中间态会提前露出输入框。
+    function clearAiFailure() {
+        aiFailureActive = false;
+        if (aiFailurePanel) aiFailurePanel.classList.add('hidden');
+        if (reportNav) reportNav.classList.remove('hidden');
+        readingBlocksContainer.classList.remove('hidden');
+        if (reflectionCard) reflectionCard.classList.remove('hidden');
+        if (btnShareReport) btnShareReport.disabled = false;
+        delete btnSaveReport.dataset.aiLock;
+        resetSaveButton();
     }
 
     // 计数器不再逐键 aria-live 播报；停顿或失焦后用独立 status 节点播报一次。
@@ -1065,6 +1167,8 @@ document.addEventListener('DOMContentLoaded', () => {
         AI.cancelCurrent();
         stopAiProgress({ moveFocus: false });
         clearAiLock();
+        // 新一局开局：上一局的失败面板必须收掉，否则会盖在新牌的正文上。
+        clearAiFailure();
         const sessionAtStart = readingSession;
         historySaved = false;
         currentHistoryId = null;
@@ -1395,6 +1499,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function revealFateReadingReport() {
         readingReport.classList.remove('hidden');
+        // 新一局报告：上一局的失败态不能带过来（失败面板收起、导出按钮恢复）。
+        clearAiFailure();
         setPartialNotice([]);
         readingTruncated = false;
         readingTruncatedReason = '';
@@ -1466,7 +1572,9 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        // AI 离线或失败时都会留下档案；成功后再标记为 AI 解读。
+        // 只有 AI 离线（关闭）这一条同步路径会立刻落档：那一次解读本身就是最终的本地结果。
+        // AI 模式下的失败不再落档 —— 它只收起正文、亮出失败面板，档案等真正拿到 AI 解读
+        // （或用户主动取消）再写，否则今日一抽会被一条「AI 没成」的空记录锁死一整天。
         if (!AI.available) saveHistory(lastReadingSections, false);
         enhanceReadingWithAI(readingSession);
     }
@@ -1639,7 +1747,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function resetSaveButton() {
         delete btnSaveReport.dataset.exporting;
-        btnSaveReport.disabled = Boolean(btnSaveReport.dataset.aiLock);
+        // 失败态下没有可保存的解读：aiLock 会被 clearAiLock 清掉，但按钮必须继续禁用，
+        // 否则用户能把一张「AI 未完成」的报告存成长图。
+        btnSaveReport.disabled = Boolean(btnSaveReport.dataset.aiLock) || aiFailureActive;
         saveLabel.textContent = '保存完整长图';
     }
 
@@ -1819,6 +1929,8 @@ document.addEventListener('DOMContentLoaded', () => {
         AI.cancelCurrent();
         stopAiProgress({ moveFocus: false });
         clearAiLock();
+        // 全局重来：失败面板与它禁用的导出按钮一并复位，否则重开一局后按钮还是灰的。
+        clearAiFailure();
         revealCardsDisplay.innerHTML = '';
         readingBlocksContainer.innerHTML = '';
         aiChatBlock.classList.add('hidden');
@@ -2906,6 +3018,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (reportTruncatedNotice) reportTruncatedNotice.classList.add('hidden');
                 setReportSource('AI 解读');
             }
+            // 重新感应成功：撤掉失败面板，恢复正文/导航/复盘与导出按钮。
+            clearAiFailure();
             showAiChatBlock();
         } catch (err) {
             if (err && err.code === 'cancelled') {
@@ -2923,36 +3037,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 showToast('已取消 AI 生成，为你保留完整的本地解读。');
                 return;
             }
-            console.warn('AI 解读失败，已回退本地解读引擎：', err);
+            // AI 模式下失败不再静默回退本地解读：本地文案会被当成「这次的 AI 结果」，
+            // 还会被写进档案 —— 今日一抽尤其危险，一旦落档当天就再也抽不了。
+            // 这里只收起正文、亮出失败面板，档案一个字都不写。
+            console.warn('AI 解读失败：', err);
             if (session !== readingSession) return;
-            blocks.forEach(el => { if (el.dataset.localHtml) el.innerHTML = el.dataset.localHtml; });
-            lastReadingSections = collectReportSections();
-            readingTruncated = false;
-            readingTruncatedReason = '';
-            refreshShareImageAfterReadingChange();
-            saveHistory(lastReadingSections, false);
-            setReportSource('本地解读');
-            if (reportTruncatedNotice) reportTruncatedNotice.classList.add('hidden');
-            setPartialNotice([]);
+            showAiFailure(err);
             if (err && (err.status === 429 || err.upstreamStatus === 429)) {
-                // 重试入口已移除，429 只提示等待秒数，不再渲染冷却倒计时按钮。
+                // 面板上的提示是通用的，429 额外把服务端给的等待秒数说出来。
                 const wait = Math.max(1, Math.round(Number(err.retryAfter) || 30));
-                showToast(`请求过于频繁，请 ${wait} 秒后再试；已为你保留完整的本地解读。`);
-            } else if (err && err.code === 'refusal') {
-                showToast('模型拒绝了本次请求，已为你保留完整的本地解读。');
-            } else if (err && err.code === 'unformatted') {
-                showToast('模型未按分段格式返回，已改用本地解读。');
-            } else if (err && err.code === 'truncated-short') {
-                showToast('本次解读因长度上限被截断，已为你保留完整的本地解读。');
-            } else if (err && err.code === 'empty') {
-                showToast('AI 返回了空内容，已为你保留完整的本地解读。');
-            } else if (err && err.code === 'timeout') {
-                const seconds = Math.max(1, Math.round((Number(err.timeoutMs) || 60000) / 1000));
-                showToast(`AI 回应超时（${seconds} 秒），可能是模型生成较慢；已为你保留完整的本地解读。`);
-            } else if (err && /无法连接|Failed to fetch|NetworkError/i.test(String(err.message || ''))) {
-                showToast('无法连接 AI 网关，请检查网络或 TAROT_API_BASE；已为你保留完整的本地解读。');
-            } else {
-                showToast('AI 暂时未能回应，已为你保留完整的本地解读。');
+                showToast(`请求过于频繁，请 ${wait} 秒后再点「重新感应」。`);
+                // 光提示不够：限流期间连点会继续打到上游，把冷却真的按在按钮上。
+                // 与追问的 429 共用同一套倒计时（结束后自动恢复原文案与可点状态）。
+                startCooldown(wait, [btnAiFailureRetry]);
             }
         } finally {
             // 旧局的请求可能在新局开始后才 settle；此时进度条/保存锁已归新局所有，
@@ -2961,7 +3058,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 stopAiProgress();
                 blocks.forEach(el => el.classList.remove('ai-generating'));
                 delete btnSaveReport.dataset.aiLock;
-                if (!btnSaveReport.dataset.exporting) btnSaveReport.disabled = false;
+                // 失败态没有可保存的内容，按钮必须留在禁用位（resetSaveButton 同样认这个标记）。
+                if (!btnSaveReport.dataset.exporting) btnSaveReport.disabled = aiFailureActive;
             }
         }
     }
@@ -2969,6 +3067,22 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnAiCancel) {
         btnAiCancel.addEventListener('click', () => {
             if (!AI.cancelCurrent()) showToast('星见已经完成这次感应。');
+        });
+    }
+
+    // 「重新感应」：用同一副牌、同一个问题重发一次 AI 请求，不重新抽牌。
+    // 这里必须先退出失败态再进 enhanceReadingWithAI —— 它内部会重抓 localHtml 底稿，
+    // 若停在失败态（正文隐藏、占位符已清），重试就没有可回填的本地文案了。
+    if (btnAiFailureRetry) {
+        btnAiFailureRetry.addEventListener('click', () => {
+            if (!aiFailureActive) return;
+            if (!AI.available) {
+                showToast('AI 解读当前不可用，请刷新页面后再试。');
+                return;
+            }
+            clearAiFailure();
+            setReportSource('本地解读');
+            enhanceReadingWithAI(readingSession);
         });
     }
     // --- 追问对话 ---
@@ -3505,6 +3619,16 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.getElementById('btn-save-reflection').addEventListener('click', () => {
         if (!lastReadingSections) return;
+        // 失败态没有 AI 解读可存：复盘区虽然已收起，但这里再拦一道，
+        // 免得任何路径（键盘/脚本）把只有本地模板文案的解读写进档案。
+        if (aiFailureActive) return;
+        // 「重新感应」点了之后、AI 还没回话的这段时间也不算失败态（aiFailureActive 已复位），
+        // 但此时存下去的是本地模板文案 —— 若重试再失败，今日一抽会被这条 ai:false 档案
+        // 判成「今天已经抽过」，整天都进不去。与保存长图/分享同款守卫，生成中一律不落档。
+        if (readingReport.querySelector('.ai-generating')) {
+            showToast('星见还在重新感应，等解读完成后再保存行动与复盘吧。');
+            return;
+        }
         // 档案被清空（或另一个标签页清空）后，内存里的 historySaved 可能仍是 true，
         // 直接 saveHistory 会被守卫拦下。这里显式复位，保证行动/复盘重新建档。
         if (!currentHistoryId) {
@@ -3545,6 +3669,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     feedbackButtons.forEach(button => button.addEventListener('click', () => {
         if (!lastReadingSections) return;
+        if (aiFailureActive) return;
+        // 同上：重新感应的空窗期里喂反馈也会顺带把本地模板建档案，一并拦住。
+        if (readingReport.querySelector('.ai-generating')) {
+            showToast('星见还在重新感应，等解读完成后再记录反馈吧。');
+            return;
+        }
         if (!currentHistoryId) {
             historySaved = false;
             saveHistory(lastReadingSections, false);
@@ -4405,13 +4535,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         // AI 生成中返回：在途回调会被 readingSession 作废，先把本地解读落档，
         // 否则这次占卜会完全从档案里消失（AI 关闭时同一流程是会落档的）。
-        if (lastReadingSections && !historySaved) {
+        // AI 失败态例外：这次的结论是「AI 没有给出解读」，把本地模板文案写进档案
+        // 会让今日一抽当天再也抽不了，也会让用户回看时误以为那是 AI 的答案。
+        if (lastReadingSections && !historySaved && !aiFailureActive) {
             saveHistory(lastReadingSections, false);
         }
         readingSession++; // 作废在途的 AI 解读，避免它写进已清空的页面
         AI.cancelCurrent();
         stopAiProgress({ moveFocus: false });
         clearAiLock();
+        clearAiFailure();
         cancelPendingViewSwitch();
         readingReport.classList.add('hidden');
         revealCardsDisplay.innerHTML = '';

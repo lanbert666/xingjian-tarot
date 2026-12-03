@@ -145,6 +145,13 @@
                         <span id="ai-progress-text" role="status" aria-live="polite">✦ 星见正在感应星轨…</span>
                         <button id="btn-ai-cancel" class="text-btn ai-cancel" type="button">取消生成</button>
                     </div>
+                    <!-- AI 没能给出解读时的占位：正文整块收起，只留这句话和重新感应入口，
+                         避免用户把本地模板文案当成这次的 AI 结果（今日一抽尤其不能落到档案里）。 -->
+                    <div id="ai-failure-panel" class="ai-failure-panel hidden" role="status">
+                        <p id="ai-failure-title" class="ai-failure-title"></p>
+                        <p id="ai-failure-hint" class="ai-failure-hint"></p>
+                        <button id="btn-ai-failure-retry" class="mystic-btn" type="button">✨ 重新感应</button>
+                    </div>
                     <nav id="report-nav" class="report-nav" aria-label="报告导航">
                         <span class="report-nav-label">报告目录</span>
                         <div id="report-position-links" class="report-position-links"></div>

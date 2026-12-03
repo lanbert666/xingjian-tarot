@@ -910,6 +910,10 @@ function streamChat(req, res, { input, maxTokens, reasoning }) {
     const body = buildUpstreamBody(PROVIDER.format, input, maxTokens, reasoning);
     // 三种 format 的流式开关都叫顶层 stream；各家内部字段由上面的解析器分别认。
     body.stream = true;
+    // OpenAI 兼容接口默认不在流里回 usage，必须显式要，否则整条流一个 token 数都拿不到，
+    // 账本会从流式上线那天起彻底断掉（Anthropic 走 message_start/message_delta、
+    // Responses 走 response.completed，本来就带 usage，不用额外开）。
+    if (PROVIDER.format === 'openai') body.stream_options = { include_usage: true };
     const bodyText = JSON.stringify(body);
     const transport = PROVIDER.protocol === 'http:' ? http : https;
     const opts = upstreamRequestOptions(bodyText);
